@@ -36,6 +36,7 @@ pub fn build(b: *std.Build) !void {
     // All our steps which we'll hook up later. The steps are shown
     // up here just so that they are more self-documenting.
     const libvt_step = b.step("lib-vt", "Build libghostty-vt");
+    const ghosd_step = b.step("ghosd", "Build the ghosd headless daemon (slim deps, no GUI libs)");
     const run_step = b.step("run", "Run the app");
     const run_valgrind_step = b.step(
         "run-valgrind",
@@ -61,6 +62,15 @@ pub fn build(b: *std.Build) !void {
 
     // Ghostty executable, the actual runnable Ghostty program.
     const exe = try buildpkg.GhosttyExe.init(b, &config, &deps);
+
+    // ghosd daemon executable - headless server for remote terminal sessions.
+    // Uses slim deps (GhosdDeps) - no freetype, harfbuzz, opengl, fonts, etc.
+    // Can be built standalone via: zig build ghosd
+    const ghosd_exe = try buildpkg.GhosttyGhosd.init(b, &config);
+    if (config.target.result.os.tag != .windows) {
+        ghosd_step.dependOn(&ghosd_exe.exe.step);
+        ghosd_exe.install();
+    }
 
     // Ghostty docs
     const docs = try buildpkg.GhosttyDocs.init(b, &deps);

@@ -618,6 +618,7 @@ pub fn genericMacOSTarget(
 /// Therefore, main.zig uses this to switch between the different entrypoints.
 pub const ExeEntrypoint = enum {
     ghostty,
+    ghosd,
     helpgen,
     mdgen_ghostty_1,
     mdgen_ghostty_5,
