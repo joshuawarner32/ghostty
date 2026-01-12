@@ -193,6 +193,12 @@ pub const Command = union(Key) {
     /// ConEmu GUI macro (OSC 9;6)
     conemu_guimacro: [:0]const u8,
 
+    /// OSC 555. Ghostty-specific: configure current pane to connect to ghosd
+    /// or disconnect from ghosd and return to plain terminal.
+    /// - OSC 555;host:port = connect pane to ghosd at host:port
+    /// - OSC 555; or OSC 555 = disconnect from ghosd, return to plain terminal
+    ghosd_pane: GhosdPane,
+
     pub const Key = LibEnum(
         if (build_options.c_abi) .c else .zig,
         // NOTE: Order matters, see LibEnum documentation.
@@ -218,8 +224,16 @@ pub const Command = union(Key) {
             "conemu_progress_report",
             "conemu_wait_input",
             "conemu_guimacro",
+            "ghosd_pane",
         },
     );
+
+    /// Payload type for ghosd_pane OSC 555 command.
+    /// Extracted as named type for C ABI compatibility (stream.zig Action union).
+    pub const GhosdPane = union(enum) {
+        connect: [:0]const u8, // "host:port" or "port"
+        disconnect: void,
+    };
 
     pub const ProgressReport = struct {
         pub const State = enum(c_int) {
@@ -373,6 +387,8 @@ pub const Parser = struct {
         @"118",
         @"119",
         @"133",
+        @"55",
+        @"555",
         @"777",
     };
 
@@ -433,7 +449,7 @@ pub const Parser = struct {
             .prompt_start,
             .report_pwd,
             .show_desktop_notification,
-            => {},
+            .ghosd_pane => {},
         }
 
         self.state = .start;
@@ -599,6 +615,17 @@ pub const Parser = struct {
             .@"5" => switch (c) {
                 ';' => if (self.ensureAllocator()) self.writeToFixed(),
                 '2' => self.state = .@"52",
+                '5' => self.state = .@"55",
+                else => self.state = .invalid,
+            },
+
+            .@"55" => switch (c) {
+                '5' => self.state = .@"555",
+                else => self.state = .invalid,
+            },
+
+            .@"555" => switch (c) {
+                ';' => self.writeToFixed(),
                 else => self.state = .invalid,
             },
 
@@ -687,12 +714,80 @@ pub const Parser = struct {
 
             .@"52" => self.parseClipboardOperation(terminator_ch),
 
+            .@"55",
             .@"77" => null,
 
             .@"133" => self.parseSemanticPrompt(terminator_ch),
 
+            .@"555" => self.parseGhosdPane(terminator_ch),
+
             .@"777" => self.parseRxvtExtension(terminator_ch),
         };
+    }
+
+    /// Parse OSC 555: ghosd pane connect/disconnect
+    /// OSC 555;host:port = connect to ghosd
+    /// OSC 555; or OSC 555 (with no/writer but empty data) = disconnect
+    fn parseGhosdPane(self: *Parser, _: ?u8) ?*Command {
+        const data = data: {
+            const writer = self.writer orelse break :data null;
+            break :data writer.buffered();
+        };
+
+        // If no writer (got OSC 555 with no ;) or empty data after ;, it's disconnect
+        if (data == null or data.?.len == 0) {
+            self.command = .{ .ghosd_pane = .disconnect };
+            return &self.command;
+        }
+
+        // Non-empty data: connect to host:port (or just :port)
+        // Remove trailing semicolon if writeToFixed added one - actually looking at
+        // parseChangeWindowTitle, writer.writeByte(0) is used as sentinel. The buffered()
+        // returns data without that. Let me check - the writer accumulates chars after ';'
+        // so for "555;localhost:12345" we'd have "localhost:12345" in buffer.
+        // We need to null-terminate for [:0]const u8. The buffer is MAX_BUF and we need
+        // to create a sentinel-terminated slice. Looking at other parsers, they do
+        // data[0 .. data.len - 1 :0] when they've written an extra byte. But writeToFixed
+        // doesn't add a sentinel automatically - the data is raw.
+        // We need to ensure the slice is null-terminated. The buffer should have space.
+        // Let me check: for writeToFixed, we just write the chars. So for "555;host:123",
+        // buffer will have "host:123". We need "host:123\x00" for [:0]const u8.
+        // The parseChangeWindowTitle does: writer.writeByte(0) then data[0..len-1:0]
+        // So it adds a 0, then takes slice excluding that 0. That gives proper :0 Sentinelled.
+        // So I need to ensure we have a null terminator. The buffer is [MAX_BUF]u8 and
+        // we're writing user data. If user sends "555;" + 2047 chars, we might not have
+        // room for the implicit sentinel in the type.
+        // Actually [:0]const u8 doesn't require the buffer to have the null - it's a
+        // runtime contract that there's a null at that position. The writer's buffer
+        // may not include it. Let me check the fixed writer's buffered() - it returns
+        // the written bytes. So we have "host:port" without null. We need to write
+        // a null to get a proper sentinel. But we're in end() and shouldn't write more.
+        // Looking at change_window_title: it does writer.writeByte(0) in the parse fn,
+        // before getting buffered(). So the ; triggers writeToFixed, then user data
+        // gets written, then on end() we call parse which does writeByte(0) then buffered().
+        // So I need to do: writer.writeByte(0) catch { ... }; const data = writer.buffered();
+        // return data[0..data.len-1:0]. But wait, the writer might be the allocating one
+        // in some code paths. For @"555" we use writeToFixed. Let me just follow the pattern.
+
+        const writer = self.writer orelse {
+            self.command = .{ .ghosd_pane = .disconnect };
+            return &self.command;
+        };
+        writer.writeByte(0) catch {
+            self.state = .invalid;
+            return null;
+        };
+        const term_data = writer.buffered();
+        if (term_data.len <= 1) {
+            // Just the null we added, or empty
+            self.command = .{ .ghosd_pane = .disconnect };
+            return &self.command;
+        }
+        // term_data is "host:port\x00", we want "host:port" as [:0]const u8
+        self.command = .{
+            .ghosd_pane = .{ .connect = term_data[0 .. term_data.len - 1 :0] },
+        };
+        return &self.command;
     }
 
     /// Parse OSC 0 and OSC 2

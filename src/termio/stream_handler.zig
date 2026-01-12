@@ -352,6 +352,22 @@ pub const StreamHandler = struct {
             .apc_end => try self.apcEnd(),
             .apc_put => self.apc.feed(self.alloc, value),
 
+            .ghosd_pane => {
+                switch (value) {
+                    .connect => |host_port| {
+                        // Duplicate the string for the termio thread (which will free it)
+                        const duped = self.alloc.dupe(u8, host_port) catch |err| {
+                            log.warn("failed to duplicate ghosd_pane connect string: {}", .{err});
+                            return err;
+                        };
+                        self.messageWriter(.{ .ghosd_pane = .{ .alloc = self.alloc, .connect = duped } });
+                    },
+                    .disconnect => {
+                        self.messageWriter(.{ .ghosd_pane = .{ .alloc = self.alloc, .connect = null } });
+                    },
+                }
+            },
+
             // Unimplemented
             .title_push,
             .title_pop,

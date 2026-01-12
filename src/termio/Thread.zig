@@ -350,6 +350,18 @@ fn drainMailbox(
                     self.flags.linefeed_mode,
                 );
             },
+            .ghosd_pane => |v| {
+                defer if (v.connect) |connect| v.alloc.free(connect);
+                // TODO: Implement pane backend swap to connect to ghosd.
+                // For now, the OSC 555 sequence is parsed and the message is delivered here.
+                // When a ghosd/remote backend is added, this should switch the current pane
+                // to use it (on connect) or switch back to exec/plain terminal (on disconnect).
+                if (v.connect) |connect| {
+                    log.info("ghosd_pane connect: {s} (not yet implemented)", .{connect});
+                } else {
+                    log.info("ghosd_pane disconnect (not yet implemented)", .{});
+                }
+            },
         }
     }
 

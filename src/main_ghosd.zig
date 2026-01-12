@@ -2,13 +2,16 @@
 //! sessions with multiple panes (tmux-like) and accepts connections from
 //! ghostty clients.
 //!
-//! Usage: ghosd [--port=PORT] [--bind=ADDRESS]
+//! Usage:
+//!   ghosd [--port=PORT] [--bind=ADDRESS]     - Run daemon mode
+//!   ghosd ssh <host> [ssh_args...]           - SSH mode: run ghosd on remote, forward port, connect pane
 //!
 //! Ghostty clients can connect with: ghostty --connect=host:port
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const mem = std.mem;
 const posix = std.posix;
 
 const build_options = @import("build_options");
@@ -19,6 +22,18 @@ const Command = @import("Command.zig");
 const ghosd_protocol = @import("ghosd.zig").protocol;
 
 const log = std.log.scoped(.ghosd);
+
+/// Mode determined by parsing command-line arguments
+const Args = union(enum) {
+    daemon: struct {
+        port: u16,
+        bind_address: []const u8,
+    },
+    ssh: struct {
+        host: []const u8,
+        ssh_args: []const []const u8,
+    },
+};
 
 /// Buffer size for protocol messages (header + max reasonable payload)
 const PROTOCOL_BUFFER_SIZE = ghosd_protocol.HEADER_SIZE + 65536;
@@ -546,7 +561,7 @@ const Daemon = struct {
     }
 };
 
-fn parseArgs(alloc: Allocator) !struct { port: u16, bind_address: []const u8 } {
+fn parseArgs(alloc: Allocator) !Args {
     var port: u16 = DEFAULT_PORT;
     var bind_address: []const u8 = DEFAULT_BIND;
 
@@ -556,57 +571,260 @@ fn parseArgs(alloc: Allocator) !struct { port: u16, bind_address: []const u8 } {
     // Skip program name
     _ = iter.next();
 
-    while (iter.next()) |arg| {
-        if (std.mem.startsWith(u8, arg, "--port=")) {
-            const port_str = arg["--port=".len..];
-            port = std.fmt.parseInt(u16, port_str, 10) catch |err| {
-                std.log.err("invalid port: {s}", .{port_str});
-                return err;
+    // Check for ssh subcommand as first argument
+    const first_arg = iter.next();
+    if (first_arg) |arg| {
+        if (mem.eql(u8, arg, "ssh")) {
+            // ghosd ssh <host> [ssh_args...]
+            const host = iter.next() orelse {
+                std.log.err("ghosd ssh requires a host argument", .{});
+                std.log.err("Usage: ghosd ssh <host> [ssh_args...]", .{});
+                return error.MissingHost;
             };
-        } else if (std.mem.startsWith(u8, arg, "--bind=")) {
-            bind_address = try alloc.dupe(u8, arg["--bind=".len..]);
-        } else if (std.mem.eql(u8, arg, "--port") or std.mem.eql(u8, arg, "-p")) {
-            const port_str = iter.next() orelse {
-                std.log.err("--port requires an argument", .{});
-                return error.MissingPort;
-            };
-            port = std.fmt.parseInt(u16, port_str, 10) catch |err| {
-                std.log.err("invalid port: {s}", .{port_str});
-                return err;
-            };
-        } else if (std.mem.eql(u8, arg, "--bind") or std.mem.eql(u8, arg, "-b")) {
-            const addr = iter.next() orelse {
-                std.log.err("--bind requires an argument", .{});
-                return error.MissingBind;
-            };
-            bind_address = try alloc.dupe(u8, addr);
-        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [1024]u8 = undefined;
-            var stdout_file = std.fs.File.stdout();
-            var stdout_writer = stdout_file.writer(&buf);
-            const writer = &stdout_writer.interface;
-            try writer.print(
-                \\ghosd - The Ghostty daemon
-                \\
-                \\Usage: ghosd [options]
-                \\
-                \\Options:
-                \\  --port=PORT, -p PORT    Port to listen on (default: {d})
-                \\  --bind=ADDR, -b ADDR   Address to bind to (default: {s})
-                \\  --help, -h              Show this help
-                \\
-                \\ghosd runs headless on a server, managing terminal sessions with
-                \\multiple panes (similar to tmux). Ghostty clients can connect using:
-                \\
-                \\  ghostty --connect=HOST:PORT
-                \\
-            , .{ DEFAULT_PORT, DEFAULT_BIND });
-            stdout_writer.end() catch {};
-            posix.exit(0);
+            var ssh_args = std.ArrayList([]const u8).empty;
+            while (iter.next()) |ssh_arg| {
+                try ssh_args.append(alloc, ssh_arg);
+            }
+            return .{ .ssh = .{
+                .host = host,
+                .ssh_args = try ssh_args.toOwnedSlice(alloc),
+            } };
         }
+
+        // Not ssh - process first arg and remaining as daemon args
+        var args_list = std.ArrayList([]const u8).empty;
+        try args_list.append(alloc, arg);
+        while (iter.next()) |a| try args_list.append(alloc, a);
+
+        var i: usize = 0;
+        while (i < args_list.items.len) : (i += 1) {
+            const daemon_arg = args_list.items[i];
+            if (mem.startsWith(u8, daemon_arg, "--port=")) {
+                const port_str = daemon_arg["--port=".len..];
+                port = std.fmt.parseInt(u16, port_str, 10) catch |err| {
+                    std.log.err("invalid port: {s}", .{port_str});
+                    args_list.deinit(alloc);
+                    return err;
+                };
+            } else if (mem.startsWith(u8, daemon_arg, "--bind=")) {
+                bind_address = try alloc.dupe(u8, daemon_arg["--bind=".len..]);
+            } else if (mem.eql(u8, daemon_arg, "--port") or mem.eql(u8, daemon_arg, "-p")) {
+                i += 1;
+                const port_str = if (i < args_list.items.len) args_list.items[i] else {
+                    std.log.err("--port requires an argument", .{});
+                    args_list.deinit(alloc);
+                    return error.MissingPort;
+                };
+                port = std.fmt.parseInt(u16, port_str, 10) catch |err| {
+                    std.log.err("invalid port: {s}", .{port_str});
+                    args_list.deinit(alloc);
+                    return err;
+                };
+            } else if (mem.eql(u8, daemon_arg, "--bind") or mem.eql(u8, daemon_arg, "-b")) {
+                i += 1;
+                bind_address = if (i < args_list.items.len) try alloc.dupe(u8, args_list.items[i]) else {
+                    std.log.err("--bind requires an argument", .{});
+                    args_list.deinit(alloc);
+                    return error.MissingBind;
+                };
+            } else if (mem.eql(u8, daemon_arg, "--help") or mem.eql(u8, daemon_arg, "-h")) {
+                printHelp();
+                args_list.deinit(alloc);
+                posix.exit(0);
+            }
+            // --terminal-id is accepted but unused for now (for remote ghosd invoked by ghosd ssh)
+        }
+        args_list.deinit(alloc);
+        return .{ .daemon = .{ .port = port, .bind_address = bind_address } };
     }
 
-    return .{ .port = port, .bind_address = bind_address };
+    return .{ .daemon = .{ .port = port, .bind_address = bind_address } };
+}
+
+fn printHelp() void {
+    const help_text =
+        \\ghosd - The Ghostty daemon
+        \\
+        \\Usage:
+        \\  ghosd [options]                    Run daemon (headless terminal server)
+        \\  ghosd ssh <host> [ssh_args...]    Connect to remote via SSH, run ghosd there
+        \\
+        \\Daemon options:
+        \\  --port=PORT, -p PORT    Port to listen on (default: 12345)
+        \\  --bind=ADDR, -b ADDR   Address to bind to (default: 0.0.0.0)
+        \\  --help, -h              Show this help
+        \\
+        \\ghosd ssh:
+        \\  Connects to <host> via SSH, starts ghosd on the remote (ghosd must be
+        \\  installed on remote), sets up port forwarding, and emits OSC 555 to
+        \\  switch the current Ghostty pane to connect to the remote ghosd.
+        \\  Supports auto-reconnect on disconnect. Clean remote exit (e.g. Ctrl+D
+        \\  in the remote shell) will disconnect and return to local shell.
+        \\
+        \\  Additional arguments are passed to ssh (e.g. -i keyfile, -p port).
+        \\
+        \\Connect to daemon: ghostty --connect=HOST:PORT
+        \\
+    ;
+    var buffer: [1024]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buffer);
+    const stdout = &stdout_writer.interface;
+    stdout.writeAll(help_text) catch {};
+    stdout.flush() catch {};
+}
+
+/// Pick a random port in the dynamic/private range (49152-65535)
+fn pickRandomPort() !u16 {
+    var prng = std.Random.DefaultPrng.init(blk: {
+        var seed: u64 = undefined;
+        std.posix.getrandom(std.mem.asBytes(&seed)) catch {
+            seed = @intCast(std.time.milliTimestamp());
+        };
+        break :blk seed;
+    });
+    const port = prng.random().intRangeAtMost(u16, 49152, 65535);
+    return port;
+}
+
+/// Emit OSC 555 sequence to connect pane to ghosd at host:port
+/// Format: ESC ] 555 ; host:port BEL
+fn emitOsc555Connect(host: []const u8, port: u16) !void {
+    var buffer: [256]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buffer);
+    const stdout = &stdout_writer.interface;
+    try stdout.print("\x1b]555;{s}:{d}\x07", .{ host, port });
+    try stdout.flush();
+}
+
+/// Emit OSC 555 sequence to disconnect pane from ghosd
+/// Format: ESC ] 555 ; BEL (empty data = disconnect)
+fn emitOsc555Disconnect() !void {
+    var buffer: [64]u8 = undefined;
+    var stdout_writer = std.fs.File.stdout().writer(&buffer);
+    const stdout = &stdout_writer.interface;
+    try stdout.writeAll("\x1b]555;\x07");
+    try stdout.flush();
+}
+
+/// Run ghosd in SSH mode: connect to remote, run ghosd there, forward port, connect pane.
+/// Handles: auto-reconnect on connection drop, clean exit when remote shell exits.
+fn runSsh(alloc: Allocator, host: []const u8, ssh_args: []const []const u8) !void {
+    // ghosd ssh is meant to be run from within a Ghostty terminal. It will:
+    // 1. Spawn: ssh -o ExitOnForwardFailure=yes -L local_port:127.0.0.1:remote_port [ssh_args] host -- ghosd --port=remote_port
+    // 2. Emit OSC 555;127.0.0.1:local_port to switch current pane to ghosd connection
+    // 3. Wait for ssh to exit
+    // 4. On unexpected exit (network drop, etc): reconnect loop - re-pick ports, re-spawn
+    // 5. On clean exit (remote ghosd's shell exited, e.g. user pressed Ctrl+D): emit OSC 555; (disconnect), then exit
+
+    var reconnect_count: u32 = 0;
+    const max_reconnect_attempts: u32 = 100; // Limit to avoid infinite loop
+
+    while (true) : (reconnect_count += 1) {
+        const local_port = try pickRandomPort();
+        const remote_port = try pickRandomPort();
+
+        // Build ssh command.
+        // -L local_port:127.0.0.1:remote_port: forward our local_port to remote's 127.0.0.1:remote_port
+        // -o ExitOnForwardFailure=yes: fail if we can't set up the forward (e.g., local_port in use)
+        // --: separator before remote command
+        // ghosd --port=remote_port: run ghosd on remote, binding to remote_port
+        var ssh_argv = std.ArrayList([]const u8).empty;
+        defer ssh_argv.deinit(alloc);
+
+        try ssh_argv.append(alloc, "ssh");
+        try ssh_argv.append(alloc, "-o");
+        try ssh_argv.append(alloc, "ExitOnForwardFailure=yes");
+        try ssh_argv.appendSlice(alloc, ssh_args);
+
+        // -L must come before host
+        var l_arg: [64]u8 = undefined;
+        const l_str = std.fmt.bufPrint(&l_arg, "-L{d}:127.0.0.1:{d}", .{ local_port, remote_port }) catch return error.SshArgTooLong;
+        try ssh_argv.append(alloc, l_str);
+
+        try ssh_argv.append(alloc, host);
+        try ssh_argv.append(alloc, "--");
+
+        var ghosd_port_arg: [32]u8 = undefined;
+        const ghosd_port_str = std.fmt.bufPrint(&ghosd_port_arg, "--port={d}", .{remote_port}) catch return error.GhosdArgTooLong;
+        try ssh_argv.append(alloc, "ghosd");
+        try ssh_argv.append(alloc, ghosd_port_str);
+
+        var child = std.process.Child.init(ssh_argv.items, alloc);
+        child.stdin_behavior = .Ignore;
+        child.stdout_behavior = .Inherit; // Let user see any ghosd/ssh messages (though ghosd logs to stderr with GHOSTTY_LOG)
+        child.stderr_behavior = .Inherit;
+
+        log.info("ghosd ssh: connecting to {s}, local port {d} -> remote ghosd port {d}", .{ host, local_port, remote_port });
+
+        child.spawn() catch |err| {
+            std.log.err("ghosd ssh: failed to spawn ssh: {}", .{err});
+            std.log.err("  Ensure 'ssh' is available and {s} is reachable.", .{host});
+            return err;
+        };
+
+        // Emit OSC 555 to connect the current pane to our local port (which forwards to remote ghosd)
+        emitOsc555Connect("127.0.0.1", local_port) catch |err| {
+            log.warn("ghosd ssh: failed to emit OSC 555 connect: {}", .{err});
+        };
+
+        // Wait for SSH to exit
+        const term = child.wait() catch |err| {
+            log.warn("ghosd ssh: error waiting for ssh: {}", .{err});
+            // Emit disconnect before reconnect
+            emitOsc555Disconnect() catch {};
+            if (reconnect_count >= max_reconnect_attempts) {
+                std.log.err("ghosd ssh: max reconnect attempts reached", .{});
+                return err;
+            }
+            // Brief delay before reconnect
+            std.Thread.sleep(100 * std.time.ns_per_ms);
+            continue;
+        };
+
+        // SSH exited - determine why
+        switch (term) {
+            .Exited => |code| {
+                // Exit code 0: remote command (ghosd) exited cleanly - user likely exited the remote shell (Ctrl+D)
+                // Exit code != 0: could be SSH connection failure, ghosd not found on remote, etc.
+                if (code == 0) {
+                    // Clean exit: user exited remote shell. Emit disconnect and we're done.
+                    log.info("ghosd ssh: remote session ended cleanly (exit code 0)", .{});
+                    emitOsc555Disconnect() catch {};
+                    return;
+                }
+                // Non-zero: possibly connection lost, or ghosd failed to start (e.g., not installed)
+                log.warn("ghosd ssh: ssh exited with code {d}", .{code});
+                if (code == 255) {
+                    // SSH connection/authentication error. Could be: ghosd not found on remote,
+                    // connection refused, auth failed. Don't auto-reconnect for 255 - likely config issue.
+                    std.log.err("ghosd ssh: ssh exited with 255 - check that ghosd is installed on remote and ssh connectivity", .{});
+                    emitOsc555Disconnect() catch {};
+                    return error.SshConnectionFailed;
+                }
+            },
+            .Signal => |sig| {
+                log.warn("ghosd ssh: ssh killed by signal {}", .{sig});
+            },
+            .Stopped => |sig| {
+                log.warn("ghosd ssh: ssh stopped by signal {}", .{sig});
+            },
+            .Unknown => |code| {
+                log.warn("ghosd ssh: ssh terminated with unknown status {d}", .{code});
+            },
+        }
+
+        // Emit disconnect before potential reconnect
+        emitOsc555Disconnect() catch {};
+
+        // Connection dropped (non-clean) - try to reconnect
+        if (reconnect_count >= max_reconnect_attempts) {
+            std.log.err("ghosd ssh: max reconnect attempts reached, giving up", .{});
+            return;
+        }
+
+        log.info("ghosd ssh: connection lost, reconnecting ({d}/{d})...", .{ reconnect_count + 1, max_reconnect_attempts });
+        std.Thread.sleep(500 * std.time.ns_per_ms); // Wait before reconnect
+    }
 }
 
 pub fn main() !void {
@@ -625,24 +843,36 @@ pub fn main() !void {
         std.log.err("failed to parse arguments: {}", .{err});
         posix.exit(1);
     };
-    defer if (args.bind_address.ptr != DEFAULT_BIND.ptr) alloc.free(args.bind_address);
 
-    std.log.info("ghosd starting (ghostty version {s})", .{build_options.app_version_string});
+    switch (args) {
+        .ssh => |ssh_args| {
+            defer alloc.free(ssh_args.ssh_args);
+            runSsh(alloc, ssh_args.host, ssh_args.ssh_args) catch |err| {
+                std.log.err("ghosd ssh error: {}", .{err});
+                posix.exit(1);
+            };
+        },
+        .daemon => |daemon_args| {
+            defer if (daemon_args.bind_address.ptr != DEFAULT_BIND.ptr) alloc.free(daemon_args.bind_address);
 
-    var daemon = try Daemon.init(alloc, args.port, args.bind_address);
-    defer daemon.deinit();
+            std.log.info("ghosd starting (ghostty version {s})", .{build_options.app_version_string});
 
-    // Get resources dir if available (for shell integration etc)
-    var env = internal_os.getEnvMap(alloc) catch null;
-    if (env) |*env_map| {
-        defer env_map.deinit();
-        if (env_map.get("GHOSTTY_RESOURCES_DIR")) |resources_dir| {
-            daemon.resources_dir = alloc.dupe(u8, resources_dir) catch null;
-        }
+            var daemon = try Daemon.init(alloc, daemon_args.port, daemon_args.bind_address);
+            defer daemon.deinit();
+
+            // Get resources dir if available (for shell integration etc)
+            var env = internal_os.getEnvMap(alloc) catch null;
+            if (env) |*env_map| {
+                defer env_map.deinit();
+                if (env_map.get("GHOSTTY_RESOURCES_DIR")) |resources_dir| {
+                    daemon.resources_dir = alloc.dupe(u8, resources_dir) catch null;
+                }
+            }
+
+            daemon.run() catch |err| {
+                std.log.err("daemon error: {}", .{err});
+                posix.exit(1);
+            };
+        },
     }
-
-    daemon.run() catch |err| {
-        std.log.err("daemon error: {}", .{err});
-        posix.exit(1);
-    };
 }

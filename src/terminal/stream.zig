@@ -130,6 +130,7 @@ pub const Action = union(Key) {
     set_attribute: sgr.Attribute,
     kitty_color_report: kitty.color.OSC,
     color_operation: ColorOperation,
+    ghosd_pane: osc.Command.GhosdPane,
 
     pub const Key = lib.Enum(
         lib_target,
@@ -231,6 +232,7 @@ pub const Action = union(Key) {
             "set_attribute",
             "kitty_color_report",
             "color_operation",
+            "ghosd_pane",
         },
     );
 
@@ -2096,6 +2098,10 @@ pub fn Stream(comptime Handler: type) type {
                 .hyperlink_end => {
                     @branchHint(.likely);
                     try self.handler.vt(.end_hyperlink, {});
+                },
+
+                .ghosd_pane => |v| {
+                    try self.handler.vt(.ghosd_pane, v);
                 },
 
                 .conemu_progress_report => |v| {

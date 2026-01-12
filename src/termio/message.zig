@@ -67,6 +67,16 @@ pub const Message = union(enum) {
     /// The surface gained or lost focus.
     focused: bool,
 
+    /// OSC 555: Switch current pane to connect to ghosd or disconnect.
+    /// The connect string (host:port) is allocated with the provided allocator
+    /// and must be freed by the receiver. If connect is null, disconnect.
+    ghosd_pane: struct {
+        alloc: Allocator,
+        /// If null, disconnect from ghosd and return to plain terminal.
+        /// If non-null, connect to ghosd at this host:port.
+        connect: ?[]const u8,
+    },
+
     /// Write where the data fits in the union.
     write_small: WriteReq.Small,
 
