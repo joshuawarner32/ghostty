@@ -72,6 +72,36 @@ pub fn build(b: *std.Build) !void {
         ghosd_exe.install();
     }
 
+    // ghosd cross-compilation: zig build ghosd-all
+    // Builds aarch64-macos (app bundle + ghosd ssh to Mac), x86_64-linux, aarch64-linux (ghosd ssh to Linux).
+    // May fail without proper cross-compilation toolchains (e.g. Linux->macOS needs macOS SDK).
+    const ghosd_all_step = b.step("ghosd-all", "Build ghosd for mac arm64, linux amd64, and linux arm64");
+    const ghosd_targets = try buildpkg.GhosttyGhosd.resolveCrossCompileTargets(b);
+    const ghosd_macos = try buildpkg.GhosttyGhosd.initForTarget(
+        b,
+        &config,
+        ghosd_targets.aarch64_macos,
+        "ghosd-aarch64-macos",
+    );
+    const ghosd_linux_x64 = try buildpkg.GhosttyGhosd.initForTarget(
+        b,
+        &config,
+        ghosd_targets.x86_64_linux,
+        "ghosd-x86_64-linux",
+    );
+    const ghosd_linux_arm64 = try buildpkg.GhosttyGhosd.initForTarget(
+        b,
+        &config,
+        ghosd_targets.aarch64_linux,
+        "ghosd-aarch64-linux",
+    );
+    ghosd_all_step.dependOn(&ghosd_macos.exe.step);
+    ghosd_all_step.dependOn(&ghosd_linux_x64.exe.step);
+    ghosd_all_step.dependOn(&ghosd_linux_arm64.exe.step);
+    ghosd_macos.install();
+    ghosd_linux_x64.install();
+    ghosd_linux_arm64.install();
+
     // Ghostty docs
     const docs = try buildpkg.GhosttyDocs.init(b, &deps);
     if (config.emit_docs) {
@@ -185,6 +215,8 @@ pub fn build(b: *std.Build) !void {
             },
         );
         if (config.emit_macos_app) {
+            // Xcode project copies zig-out/bin/ghosd-aarch64-macos to Contents/MacOS/ghosd
+            macos_app.build.step.dependOn(&ghosd_macos.install_step.step);
             macos_app.install();
         }
     }

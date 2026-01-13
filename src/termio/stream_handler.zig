@@ -355,6 +355,7 @@ pub const StreamHandler = struct {
             .ghosd_pane => {
                 switch (value) {
                     .connect => |host_port| {
+                        // OSC 555;host:port from ghosd ssh when remote ghosd is ready.
                         // Duplicate the string for the termio thread (which will free it)
                         const duped = self.alloc.dupe(u8, host_port) catch |err| {
                             log.warn("failed to duplicate ghosd_pane connect string: {}", .{err});

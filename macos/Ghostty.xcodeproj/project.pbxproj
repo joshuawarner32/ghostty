@@ -316,6 +316,7 @@
 				A5B3052D299BEAAA0047F10C /* Sources */,
 				A5B3052E299BEAAA0047F10C /* Frameworks */,
 				A5B3052F299BEAAA0047F10C /* Resources */,
+				A5GHSD0012B53AE7B000F5B91 /* Copy ghosd */,
 			);
 			buildRules = (
 			);
@@ -435,6 +436,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A5GHSD0012B53AE7B000F5B91 /* Copy ghosd */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(PROJECT_DIR)/../zig-out/bin/ghosd-aarch64-macos",
+			);
+			name = "Copy ghosd";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/MacOS/ghosd",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nmkdir -p \"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS\"\nif [ -f \"${PROJECT_DIR}/../zig-out/bin/ghosd-aarch64-macos\" ]; then\n  cp \"${PROJECT_DIR}/../zig-out/bin/ghosd-aarch64-macos\" \"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/ghosd\"\n  chmod +x \"${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}/MacOS/ghosd\"\nelse\n  echo \"warning: ghosd-aarch64-macos not found. Run 'zig build ghosd-all' or 'zig build -Demit-macos-app=true' first.\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A54F45EF2E1F047A0046BD5C /* Sources */ = {

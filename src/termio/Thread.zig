@@ -352,14 +352,14 @@ fn drainMailbox(
             },
             .ghosd_pane => |v| {
                 defer if (v.connect) |connect| v.alloc.free(connect);
-                // TODO: Implement pane backend swap to connect to ghosd.
-                // For now, the OSC 555 sequence is parsed and the message is delivered here.
-                // When a ghosd/remote backend is added, this should switch the current pane
-                // to use it (on connect) or switch back to exec/plain terminal (on disconnect).
                 if (v.connect) |connect| {
-                    log.info("ghosd_pane connect: {s} (not yet implemented)", .{connect});
+                    // OSC 555;host:port from ghosd ssh: connect pane to remote ghosd, suppress local PTY output.
+                    io.connectGhosd(data, connect) catch |err| {
+                        log.warn("ghosd_pane connect failed: {}", .{err});
+                    };
                 } else {
-                    log.info("ghosd_pane disconnect (not yet implemented)", .{});
+                    // OSC 555; or OSC 555 (empty): disconnect from ghosd, return to local PTY.
+                    io.disconnectGhosd(data);
                 }
             },
         }

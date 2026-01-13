@@ -25,6 +25,7 @@ const SegmentedPool = @import("../datastruct/main.zig").SegmentedPool;
 const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const EnvMap = std.process.EnvMap;
+const ghosd_protocol = @import("../ghosd.zig").protocol;
 const PasswdEntry = internal_os.passwd.Entry;
 const windows = internal_os.windows;
 
@@ -72,7 +73,8 @@ pub fn initTerminal(self: *Exec, term: *terminal.Terminal) void {
 
     // Setup our initial grid/screen size from the terminal. This
     // can't fail because the pty should not exist at this point.
-    self.resize(.{
+    // Pass null for td (initTerminal runs before threadEnter).
+    self.resize(null, .{
         .columns = term.cols,
         .rows = term.rows,
     }, .{
@@ -134,24 +136,30 @@ pub fn threadEnter(
     var termios_timer = try xev.Timer.init();
     errdefer termios_timer.deinit();
 
-    // Start our read thread
-    const read_thread = try std.Thread.spawn(
-        .{},
-        if (builtin.os.tag == .windows) ReadThread.threadMainWindows else ReadThread.threadMainPosix,
-        .{ pty_fds.read, io, pipe[0] },
-    );
-    read_thread.setName("io-reader") catch {};
-
-    // Setup our threadata backend state to be our own
     td.backend = .{ .exec = .{
         .start = process_start,
         .write_stream = stream,
         .process = process,
-        .read_thread = read_thread,
+        .read_thread = undefined, // set below after spawn
         .read_thread_pipe = pipe[1],
         .read_thread_fd = pty_fds.read,
+        .pty_suppress_output = .{ .raw = false },
         .termios_timer = termios_timer,
     } };
+
+    // Pass &pty_suppress_output so read thread can suppress PTY output when connected to ghosd (OSC 555).
+    const read_thread = try std.Thread.spawn(
+        .{},
+        if (builtin.os.tag == .windows) ReadThread.threadMainWindows else ReadThread.threadMainPosix,
+        .{
+            pty_fds.read,
+            io,
+            pipe[0],
+            if (builtin.os.tag == .windows) @as(?*const std.atomic.Value(bool), null) else &td.backend.exec.pty_suppress_output,
+        },
+    );
+    read_thread.setName("io-reader") catch {};
+    td.backend.exec.read_thread = read_thread;
 
     // Start our process watcher. If we have an xev.Process use it.
     if (process) |*p| p.wait(
@@ -194,6 +202,10 @@ pub fn threadEnter(
 pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
+
+    // If we're connected to ghosd (OSC 555), disconnect first. This joins the
+    // ghosd read thread and stops suppressing PTY output.
+    disconnectGhosd(td);
 
     if (exec.exited) self.subprocess.externalExit();
     self.subprocess.stop();
@@ -257,13 +269,335 @@ pub fn focusGained(
     }
 }
 
+/// Resize the terminal. td may be null when called from initTerminal (before threadEnter).
+/// When td is null, we only resize the local PTY - ghosd connection doesn't exist yet.
 pub fn resize(
     self: *Exec,
+    td: ?*termio.Termio.ThreadData,
     grid_size: renderer.GridSize,
     screen_size: renderer.ScreenSize,
 ) !void {
-    return try self.subprocess.resize(grid_size, screen_size);
+    // Resize the local PTY
+    try self.subprocess.resize(grid_size, screen_size);
+
+    // If connected to ghosd, send resize to the remote so it can update its terminal size.
+    // Only when td is non-null (i.e. not from initTerminal).
+    if (td) |t| {
+        const exec = &t.backend.exec;
+        if (exec.ghosd_stream) |*stream| {
+            sendGhosdResize(exec, stream, grid_size.rows, grid_size.columns) catch |err| {
+                log.warn("ghosd: failed to send resize: {}", .{err});
+            };
+        }
+    }
 }
+
+/// Connect this pane to ghosd at host:port (from OSC 555). Suppresses local PTY output
+/// and shows the remote ghosd's shell instead. Called when user runs `ghosd ssh` and
+/// ghosd emits OSC 555;host:port.
+pub fn connectGhosd(
+    alloc: Allocator,
+    io: *termio.Termio,
+    td: *termio.Termio.ThreadData,
+    host_port: []const u8,
+) !void {
+    if (builtin.os.tag == .windows) {
+        log.warn("ghosd connect not supported on Windows", .{});
+        return;
+    }
+
+    assert(td.backend == .exec);
+    const exec = &td.backend.exec;
+
+    if (exec.ghosd_stream != null) {
+        disconnectGhosd(td);
+    }
+
+    // Parse host:port
+    const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse {
+        log.warn("ghosd connect: invalid host:port format: {s}", .{host_port});
+        return error.InvalidHostPort;
+    };
+    const host = host_port[0..colon];
+    const port_str = host_port[colon + 1 ..];
+    const port = std.fmt.parseInt(u16, port_str, 10) catch {
+        log.warn("ghosd connect: invalid port in {s}", .{host_port});
+        return error.InvalidHostPort;
+    };
+
+    // Connect to ghosd. Use std.net.tcpConnectToHost which handles resolution
+    // and connection (Zig 0.15+ API; Address.connect was removed).
+    var stream = std.net.tcpConnectToHost(alloc, host, port) catch |err| {
+        log.warn("ghosd connect: failed to connect to {s}: {}", .{ host_port, err });
+        return err;
+    };
+    errdefer stream.close();
+
+    // Read protocol version byte (ghosd sends this on connect)
+    var version_buf: [1]u8 = undefined;
+    const version_n = stream.read(&version_buf) catch |err| {
+        log.warn("ghosd connect: failed to read version: {}", .{err});
+        return err;
+    };
+    if (version_n == 0) {
+        log.warn("ghosd connect: connection closed by remote", .{});
+        return error.ConnectionClosed;
+    }
+
+    // Read initial resize message from ghosd (it sends default 24x80 on connect).
+    // We'll send our actual size below.
+    var header_buf: [ghosd_protocol.HEADER_SIZE]u8 = undefined;
+    const header_n = stream.read(&header_buf) catch |err| {
+        log.warn("ghosd connect: failed to read initial message: {}", .{err});
+        return err;
+    };
+    if (header_n < ghosd_protocol.HEADER_SIZE) {
+        log.warn("ghosd connect: truncated initial message", .{});
+        return error.ConnectionClosed;
+    }
+    const header = ghosd_protocol.decodeHeader(&header_buf) catch |err| {
+        log.warn("ghosd connect: invalid message header: {}", .{err});
+        return err;
+    };
+    // Drain the payload if any (resize payload is 4 bytes)
+    if (header.payload_len > 0) {
+        var drain_buf: [256]u8 = undefined;
+        var to_read = @min(header.payload_len, drain_buf.len);
+        _ = stream.read(drain_buf[0..to_read]) catch {};
+        // If payload is larger than our drain buffer, read the rest in chunks
+        var remaining = header.payload_len - to_read;
+        while (remaining > 0) {
+            to_read = @min(remaining, drain_buf.len);
+            _ = stream.read(drain_buf[0..to_read]) catch break;
+            remaining -= to_read;
+        }
+    }
+
+    // Send our current terminal size to ghosd
+    const grid_size = io.size.grid();
+    sendGhosdResize(exec, &stream, grid_size.rows, grid_size.columns) catch |err| {
+        log.warn("ghosd connect: failed to send initial resize: {}", .{err});
+        return err;
+    };
+
+    // Create quit pipe for the ghosd read thread
+    const ghosd_pipe = try internal_os.pipe();
+    errdefer {
+        posix.close(ghosd_pipe[0]);
+        posix.close(ghosd_pipe[1]);
+    }
+
+    // Spawn ghosd read thread
+    const ghosd_read_thread = try std.Thread.spawn(.{}, GhosdReadThread.threadMain, .{
+        stream,
+        io,
+        alloc,
+        ghosd_pipe[0],
+    });
+    ghosd_read_thread.setName("ghosd-reader") catch {};
+
+    // Both we and the read thread hold the stream (struct copy shares the fd). We close it in disconnectGhosd.
+
+    // Update exec state
+    exec.ghosd_stream = stream;
+    exec.ghosd_read_thread = ghosd_read_thread;
+    exec.ghosd_read_thread_pipe = ghosd_pipe[1];
+    exec.pty_suppress_output.store(true, .monotonic);
+
+    // read thread owns ghosd_pipe[0] and closes it on exit
+
+    log.info("ghosd: connected to {s}", .{host_port});
+}
+
+/// Disconnect from ghosd and return to showing local PTY output. Idempotent - safe to call
+/// when not connected.
+pub fn disconnectGhosd(td: *termio.Termio.ThreadData) void {
+    assert(td.backend == .exec);
+    const exec = &td.backend.exec;
+
+    if (exec.ghosd_stream == null) return;
+
+    // Stop suppressing PTY output
+    exec.pty_suppress_output.store(false, .monotonic);
+
+    // Signal ghosd read thread to exit
+    _ = posix.write(exec.ghosd_read_thread_pipe, "x") catch {};
+    posix.close(exec.ghosd_read_thread_pipe);
+    exec.ghosd_read_thread_pipe = undefined;
+
+    // Wait for ghosd read thread to exit
+    if (exec.ghosd_read_thread) |*thread| {
+        thread.join();
+        exec.ghosd_read_thread = null;
+    }
+
+    // Close the connection
+    if (exec.ghosd_stream) |*stream| {
+        stream.close();
+        exec.ghosd_stream = null;
+    }
+
+    log.info("ghosd: disconnected", .{});
+}
+
+/// Send user input to ghosd (when connected via OSC 555). Applies linefeed mode
+/// transformation (\r -> \r\n) if needed, then encodes as ghosd input message.
+fn queueWriteToGhosd(exec: *ThreadData, stream: *std.net.Stream, data: []const u8, linefeed: bool) !void {
+    const max_payload = exec.ghosd_send_buffer.len - ghosd_protocol.HEADER_SIZE;
+
+    if (!linefeed) {
+        // Send raw data, possibly in chunks if larger than max payload
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const chunk_len = @min(data.len - offset, max_payload);
+            const chunk = data[offset..][0..chunk_len];
+            const encoded_len = try ghosd_protocol.encodeMessage(&exec.ghosd_send_buffer, .input, chunk);
+            try stream.writeAll(exec.ghosd_send_buffer[0..encoded_len]);
+            offset += chunk_len;
+        }
+        return;
+    }
+
+    // Apply \r -> \r\n transformation (same as PTY path)
+    var buf: [65536]u8 = undefined; // Max payload we can send in one message
+    var buf_i: usize = 0;
+    var i: usize = 0;
+    while (i < data.len and buf_i < buf.len - 1) {
+        const ch = data[i];
+        i += 1;
+
+        if (ch != '\r') {
+            buf[buf_i] = ch;
+            buf_i += 1;
+            continue;
+        }
+
+        // CRLF
+        buf[buf_i] = '\r';
+        buf[buf_i + 1] = '\n';
+        buf_i += 2;
+    }
+
+    const to_send = buf[0..buf_i];
+    if (to_send.len > 0) {
+        const encoded_len = try ghosd_protocol.encodeMessage(&exec.ghosd_send_buffer, .input, to_send);
+        try stream.writeAll(exec.ghosd_send_buffer[0..encoded_len]);
+    }
+
+    // If we had more data that didn't fit in buffer, send the rest without linefeed transform.
+    if (i < data.len) {
+        return queueWriteToGhosd(exec, stream, data[i..], false);
+    }
+}
+
+/// Helper to send resize message to ghosd. Caller must hold exec and a valid stream.
+fn sendGhosdResize(exec: *ThreadData, stream: *std.net.Stream, rows: u16, cols: u16) !void {
+    var resize_payload: [4]u8 = undefined;
+    const payload = try ghosd_protocol.encodeResizePayload(&resize_payload, rows, cols);
+    const encoded_len = try ghosd_protocol.encodeMessage(&exec.ghosd_send_buffer, .resize, payload);
+    try stream.writeAll(exec.ghosd_send_buffer[0..encoded_len]);
+}
+
+/// Read thread for ghosd protocol. Reads framed messages and feeds output to the terminal.
+/// On session_ended or connection close, sends ghosd_pane disconnect message to return to local PTY.
+const GhosdReadThread = struct {
+    fn threadMain(stream: std.net.Stream, io: *termio.Termio, alloc: Allocator, quit_fd: posix.fd_t) void {
+        defer posix.close(quit_fd);
+
+        if (builtin.os.tag.isDarwin()) {
+            internal_os.macos.pthread_setname_np(&"ghosd-reader".*);
+        }
+
+        var read_buffer: [ghosd_protocol.HEADER_SIZE + 65536]u8 = undefined;
+        var read_len: usize = 0;
+
+        read_loop: while (true) {
+            // Read until we have full header (5 bytes)
+            while (read_len < ghosd_protocol.HEADER_SIZE) {
+                const n = stream.read(read_buffer[read_len..ghosd_protocol.HEADER_SIZE]) catch |err| {
+                    if (err == error.ConnectionResetByPeer or err == error.BrokenPipe) break :read_loop;
+                    log.warn("ghosd read error: {}", .{err});
+                    break :read_loop;
+                };
+                if (n == 0) break :read_loop;
+                read_len += n;
+            }
+
+            if (read_len < ghosd_protocol.HEADER_SIZE) break;
+
+            const header = ghosd_protocol.decodeHeader(read_buffer[0..ghosd_protocol.HEADER_SIZE]) catch |err| {
+                log.warn("ghosd: invalid message header: {}", .{err});
+                break;
+            };
+
+            const total_msg_len = ghosd_protocol.HEADER_SIZE + header.payload_len;
+            if (total_msg_len > read_buffer.len) {
+                log.warn("ghosd: message too large: {}", .{header.payload_len});
+                break;
+            }
+
+            // Read payload
+            while (read_len < total_msg_len) {
+                const n = stream.read(read_buffer[read_len..total_msg_len]) catch |err| {
+                    if (err == error.ConnectionResetByPeer or err == error.BrokenPipe) break :read_loop;
+                    log.warn("ghosd read error: {}", .{err});
+                    break :read_loop;
+                };
+                if (n == 0) break :read_loop;
+                read_len += n;
+            }
+
+            if (read_len < total_msg_len) break;
+
+            const payload = read_buffer[ghosd_protocol.HEADER_SIZE..total_msg_len];
+
+            switch (header.msg_type) {
+                .output => {
+                    termio.Termio.processOutput(io, payload);
+                },
+                .session_ended => {
+                    // Remote shell exited (e.g. user pressed Ctrl+D). Disconnect and return to local PTY.
+                    io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = null } }, .unlocked);
+                    return;
+                },
+                .pong => {
+                    // Keepalive response - ignore
+                },
+                .resize => {
+                    // Server sent resize (e.g. initial size) - we already sent our size on connect, ignore
+                },
+                .input, .ping => {
+                    // Client->server messages, shouldn't receive from server
+                    log.debug("ghosd: unexpected message type from server: {}", .{header.msg_type});
+                },
+            }
+
+            // Shift remaining data and continue
+            if (read_len > total_msg_len) {
+                @memcpy(read_buffer[0..], read_buffer[total_msg_len..read_len]);
+                read_len -= total_msg_len;
+            } else {
+                read_len = 0;
+            }
+
+            // Check quit pipe (non-blocking peek)
+            if (builtin.os.tag != .windows) {
+                var pollfds: [1]posix.pollfd = .{.{
+                    .fd = quit_fd,
+                    .events = posix.POLL.IN,
+                    .revents = undefined,
+                }};
+                _ = posix.poll(&pollfds, 0) catch {};
+                if (pollfds[0].revents & posix.POLL.IN != 0) {
+                    return; // disconnectGhosd signaled us to quit
+                }
+            }
+        }
+
+        // Connection closed or error - notify to disconnect
+        io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = null } }, .unlocked);
+    }
+};
 
 fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
     assert(td.backend == .exec);
@@ -409,6 +743,11 @@ pub fn queueWrite(
     _ = self;
     const exec = &td.backend.exec;
 
+    // If connected to ghosd, send input to the remote shell instead of local PTY
+    if (exec.ghosd_stream) |*ghosd_stream| {
+        return queueWriteToGhosd(exec, ghosd_stream, data, linefeed);
+    }
+
     // If our process is exited then we don't send any more writes.
     if (exec.exited) return;
 
@@ -526,6 +865,20 @@ pub const ThreadData = struct {
     read_thread: std.Thread,
     read_thread_pipe: posix.fd_t,
     read_thread_fd: posix.fd_t,
+
+    /// When true, the PTY read thread should suppress/discard output.
+    /// This is used when connected to ghosd via OSC 555 - we show ghosd's
+    /// remote shell output instead of the local ghosd ssh process output.
+    pty_suppress_output: std.atomic.Value(bool) = .{ .raw = false },
+
+    /// Ghosd connection state (when pane is switched to remote ghosd via OSC 555).
+    /// When non-null, we read output from ghosd_stream and send input to it instead of PTY.
+    ghosd_stream: ?std.net.Stream = null,
+    ghosd_read_thread: ?std.Thread = null,
+    /// Write end of pipe to signal ghosd read thread to exit. Only valid when ghosd_stream != null.
+    ghosd_read_thread_pipe: posix.fd_t = undefined,
+    /// Buffer for encoding ghosd protocol messages when sending input/resize.
+    ghosd_send_buffer: [ghosd_protocol.HEADER_SIZE + 65536]u8 = undefined,
 
     /// The timer to detect termios state changes.
     termios_timer: xev.Timer,
@@ -1238,7 +1591,8 @@ const Subprocess = struct {
 /// fds and this is still much faster and lower overhead than any async
 /// mechanism.
 pub const ReadThread = struct {
-    fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t) void {
+    /// When non-null and true, suppress PTY output (used when connected to ghosd via OSC 555).
+    fn threadMainPosix(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, suppress_output: ?*const std.atomic.Value(bool)) void {
         // Always close our end of the pipe when we exit.
         defer posix.close(quit);
 
@@ -1315,6 +1669,10 @@ pub const ReadThread = struct {
                 // and let our poll happen.
                 if (n == 0) break;
 
+                // When connected to ghosd (OSC 555), suppress local PTY output - we show
+                // the remote ghosd's shell output instead of the local ghosd ssh process.
+                if (suppress_output) |s| if (s.load(.monotonic)) continue;
+
                 // log.info("DATA: {d}", .{n});
                 @call(.always_inline, termio.Termio.processOutput, .{ io, buf[0..n] });
             }
@@ -1340,7 +1698,8 @@ pub const ReadThread = struct {
         }
     }
 
-    fn threadMainWindows(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t) void {
+    fn threadMainWindows(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t, suppress_output: ?*const std.atomic.Value(bool)) void {
+        _ = suppress_output; // ghosd doesn't support Windows, so this is always null
         // Always close our end of the pipe when we exit.
         defer posix.close(quit);
 

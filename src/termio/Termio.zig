@@ -466,8 +466,8 @@ pub fn resize(
     self.size = size;
     const grid_size = size.grid();
 
-    // Update the size of our pty.
-    try self.backend.resize(grid_size, size.terminal());
+    // Update the size of our pty (and ghosd if connected via OSC 555).
+    try self.backend.resize(td, grid_size, size.terminal());
 
     // Enter the critical area that we want to keep small
     {
@@ -498,6 +498,27 @@ pub fn resize(
     // Mail the renderer so that it can update the GPU and re-render
     _ = self.renderer_mailbox.push(.{ .resize = size }, .{ .forever = {} });
     self.renderer_wakeup.notify() catch {};
+}
+
+/// Connect this pane to ghosd at host:port (OSC 555). When the user runs
+/// `ghosd ssh`, ghosd emits OSC 555;127.0.0.1:local_port to switch this pane
+/// to show the remote shell. Only supported by the exec backend.
+pub fn connectGhosd(
+    self: *Termio,
+    td: *ThreadData,
+    host_port: []const u8,
+) !void {
+    switch (self.backend) {
+        .exec => try termio.Exec.connectGhosd(self.alloc, self, td, host_port),
+    }
+}
+
+/// Disconnect from ghosd and return to showing local PTY output (OSC 555 with
+/// empty data, or when ghosd sends session_ended). Idempotent.
+pub fn disconnectGhosd(self: *Termio, td: *ThreadData) void {
+    switch (self.backend) {
+        .exec => termio.Exec.disconnectGhosd(td),
+    }
 }
 
 /// Make a size report.
