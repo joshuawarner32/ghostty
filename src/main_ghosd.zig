@@ -3,8 +3,11 @@
 //! ghostty clients.
 //!
 //! Usage:
-//!   ghosd [--port=PORT] [--bind=ADDRESS]     - Run daemon mode
-//!   ghosd ssh <remote>                       - Emit OSC 555 to switch pane to remote (Ghostty manages SSH)
+//!   ghosd [options]                    - Run daemon (hosts all shells)
+//!   ghosd start [options]              - Same as above (explicit)
+//!   ghosd new <name>                  - Create named session and attach (mandatory name)
+//!   ghosd attach <name>               - Attach to existing named session (mandatory name)
+//!   ghosd ssh <remote>                - Emit OSC 555 to switch pane to remote (Ghostty manages SSH)
 //!
 //! Ghostty clients can connect with: ghostty --connect=host:port
 
@@ -29,6 +32,16 @@ const Args = union(enum) {
         port: u16,
         bind_address: []const u8,
     },
+    start: struct {
+        port: u16,
+        bind_address: []const u8,
+    },
+    new: struct {
+        name: []const u8,
+    },
+    attach: struct {
+        name: []const u8,
+    },
     ssh: struct {
         remote: []const u8,
     },
@@ -46,6 +59,29 @@ const DEFAULT_BIND: []const u8 = "0.0.0.0";
 /// Default terminal size for new panes
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
+
+/// Return the default Unix socket path for the local daemon.
+/// Uses XDG_RUNTIME_DIR/ghosd/socket if set, else /tmp/ghosd-<uid>/socket.
+fn getDefaultSocketPath(alloc: Allocator) ![]const u8 {
+    if (posix.getenv("XDG_RUNTIME_DIR")) |dir| {
+        const path = try std.fs.path.join(alloc, &.{ std.mem.sliceTo(dir, 0), "ghosd", "socket" });
+        return path;
+    }
+    return std.fmt.allocPrint(alloc, "/tmp/ghosd-{d}/socket", .{posix.getuid()});
+}
+
+/// Create parent directory of socket_path so the Unix socket can be created.
+fn ensureSocketDir(alloc: Allocator, socket_path: []const u8) !void {
+    _ = alloc;
+    const dir = std.fs.path.dirname(socket_path) orelse return;
+    if (dir.len <= 1) return;
+    // Create path from root: open "/" and makePath(dir[1..]) to create tmp/ghosd-uid
+    var dir_file = std.fs.openDirAbsolute("/", .{}) catch return;
+    defer dir_file.close();
+    dir_file.makePath(dir[1..]) catch |e| {
+        if (e != error.PathAlreadyExists) return e;
+    };
+}
 
 /// A pane represents a single PTY running a shell, similar to tmux.
 const Pane = struct {
@@ -459,10 +495,14 @@ const Daemon = struct {
     alloc: Allocator,
     port: u16,
     bind_address: []const u8,
-    /// Zig 0.15+: StreamServer -> Server (from Address.listen())
+    /// TCP listener for Ghostty --connect
     listener: ?std.net.Server = null,
-    /// Panes in the default session (tmux-like: session contains panes)
+    /// Unix socket for local ghosd new/attach
+    unix_listener: ?std.net.Server = null,
+    socket_path_owned: ?[]const u8 = null,
+    /// All panes (owned); sessions maps name -> pane
     panes: std.ArrayListUnmanaged(*Pane) = .{},
+    sessions: std.StringHashMap(*Pane) = undefined,
     panes_mutex: std.Thread.Mutex = .{},
     next_pane_id: usize = 0,
     resources_dir: ?[]const u8 = null,
@@ -476,6 +516,7 @@ const Daemon = struct {
             .port = port,
             .bind_address = bind_address,
             .panes = try std.ArrayListUnmanaged(*Pane).initCapacity(alloc, 0),
+            .sessions = std.StringHashMap(*Pane).init(alloc),
         };
 
         return self;
@@ -486,12 +527,23 @@ const Daemon = struct {
             listener.deinit();
             self.listener = null;
         }
+        if (self.unix_listener) |*ul| {
+            ul.deinit();
+            self.unix_listener = null;
+        }
+        if (self.socket_path_owned) |path| {
+            self.alloc.free(path);
+            self.socket_path_owned = null;
+        }
 
         self.panes_mutex.lock();
         for (self.panes.items) |p| {
             p.deinit();
         }
         self.panes.deinit(self.alloc);
+        var kit = self.sessions.keyIterator();
+        while (kit.next()) |k| self.alloc.free(k.*);
+        self.sessions.deinit();
         self.panes_mutex.unlock();
 
         if (self.resources_dir) |rd| self.alloc.free(rd);
@@ -499,22 +551,11 @@ const Daemon = struct {
     }
 
     pub fn run(self: *Daemon) !void {
-        // Create initial pane with shell
-        const pane = try Pane.init(self.alloc, self.next_pane_id);
-        self.next_pane_id += 1;
+        // Create default pane for TCP (Ghostty --connect) backward compat
+        const default_pane = try self.getOrCreateSession("default");
+        _ = default_pane;
 
-        self.panes_mutex.lock();
-        self.panes.append(self.alloc, pane) catch |err| {
-            self.panes_mutex.unlock();
-            pane.deinit();
-            return err;
-        };
-        self.panes_mutex.unlock();
-
-        // Start shell in the pane
-        try pane.startShell(self.resources_dir);
-
-        // Parse bind address and start TCP listener
+        // TCP listener for Ghostty --connect
         const address = try std.net.Address.parseIp(self.bind_address, self.port);
         var server = try address.listen(.{});
         self.listener = server;
@@ -522,12 +563,53 @@ const Daemon = struct {
         log.info("ghosd listening on {s}:{}", .{ self.bind_address, self.port });
         log.info("connect with: ghostty --connect=localhost:{}", .{self.port});
 
-        // Accept connections (Zig 0.15+: accept() returns !Connection, |conn| unwraps success)
+        // Unix socket for local ghosd new/attach
+        self.socket_path_owned = getDefaultSocketPath(self.alloc) catch |err| blk: {
+            log.warn("failed to get socket path: {}", .{err});
+            break :blk null;
+        };
+        if (self.socket_path_owned) |socket_path| {
+            const dir_ok = blk: {
+                ensureSocketDir(self.alloc, socket_path) catch |err| {
+                    log.warn("failed to create socket dir: {}", .{err});
+                    break :blk false;
+                };
+                break :blk true;
+            };
+            if (dir_ok) {
+                if (std.net.Address.initUnix(socket_path)) |unix_addr| {
+                    const listen_ok = blk: {
+                        const unix_server = unix_addr.listen(.{}) catch |err| {
+                            log.warn("failed to listen on Unix socket: {}", .{err});
+                            break :blk false;
+                        };
+                        self.unix_listener = unix_server;
+                        log.info("ghosd Unix socket: {s}", .{socket_path});
+                        var unix_thread = std.Thread.spawn(.{}, unixAcceptLoop, .{self}) catch |err| {
+                            log.warn("failed to spawn Unix accept thread: {}", .{err});
+                            break :blk false;
+                        };
+                        unix_thread.detach();
+                        break :blk true;
+                    };
+                    _ = listen_ok;
+                } else |err| {
+                    log.warn("failed to init Unix address: {}", .{err});
+                }
+            }
+        }
+
+        // TCP accept loop
         while (server.accept()) |conn| {
             log.info("client connected from {any}", .{conn.address});
 
-            // For now, attach to first pane. In future: session/pane selection
-            const target_pane = pane;
+            self.panes_mutex.lock();
+            const target_pane = self.sessions.get("default") orelse {
+                self.panes_mutex.unlock();
+                conn.stream.close();
+                continue;
+            };
+            self.panes_mutex.unlock();
 
             const client = Client.init(self.alloc, conn.stream, target_pane) orelse {
                 conn.stream.close();
@@ -536,14 +618,12 @@ const Daemon = struct {
 
             target_pane.addClient(client);
 
-            // Send welcome (protocol version + initial size) to new client
             client.sendWelcome() catch |err| {
                 log.warn("failed to send welcome to client: {}", .{err});
                 client.deinit();
                 continue;
             };
 
-            // Handle client in a separate thread
             var client_thread = std.Thread.spawn(.{}, clientHandler, .{client}) catch |err| {
                 log.warn("failed to spawn client thread: {}", .{err});
                 client.deinit();
@@ -555,9 +635,110 @@ const Daemon = struct {
         }
     }
 
+    fn getOrCreateSession(self: *Daemon, name: []const u8) !*Pane {
+        self.panes_mutex.lock();
+        if (self.sessions.get(name)) |pane| {
+            self.panes_mutex.unlock();
+            return pane;
+        }
+        self.panes_mutex.unlock();
+
+        const name_owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(name_owned);
+
+        const pane = try Pane.init(self.alloc, self.next_pane_id);
+        self.next_pane_id += 1;
+        errdefer pane.deinit();
+
+        try pane.startShell(self.resources_dir);
+
+        self.panes_mutex.lock();
+        defer self.panes_mutex.unlock();
+        self.panes.append(self.alloc, pane) catch |err| {
+            pane.deinit();
+            return err;
+        };
+        self.sessions.put(name_owned, pane) catch |err| {
+            _ = self.panes.orderedRemove(self.panes.items.len - 1);
+            pane.deinit();
+            self.alloc.free(name_owned);
+            return err;
+        };
+        return pane;
+    }
+
+    fn unixAcceptLoop(self: *Daemon) void {
+        var unix_server = self.unix_listener orelse return;
+        while (unix_server.accept()) |conn| {
+            const stream = conn.stream;
+            var buf: [256]u8 = undefined;
+            var len: usize = 0;
+            while (len < buf.len) {
+                const n = stream.read(buf[len..]) catch break;
+                if (n == 0) break;
+                len += n;
+                if (mem.indexOfScalar(u8, buf[0..len], '\n')) |i| {
+                    len = i;
+                    break;
+                }
+            }
+            const line = std.mem.trim(u8, buf[0..len], &std.ascii.whitespace);
+            if (line.len == 0) {
+                stream.close();
+                continue;
+            }
+            var pane: ?*Pane = null;
+            if (mem.startsWith(u8, line, "new ")) {
+                const name = line["new ".len..];
+                if (name.len == 0) {
+                    stream.close();
+                    continue;
+                }
+                pane = self.getOrCreateSession(name) catch |err| {
+                    log.warn("unix new session failed: {}", .{err});
+                    stream.close();
+                    continue;
+                };
+            } else if (mem.startsWith(u8, line, "attach ")) {
+                const name = line["attach ".len..];
+                if (name.len == 0) {
+                    stream.close();
+                    continue;
+                }
+                self.panes_mutex.lock();
+                pane = self.sessions.get(name);
+                self.panes_mutex.unlock();
+                if (pane == null) {
+                    log.info("attach: session '{s}' not found", .{name});
+                    stream.close();
+                    continue;
+                }
+            } else {
+                stream.close();
+                continue;
+            }
+            const target_pane = pane.?;
+            const client = Client.init(self.alloc, stream, target_pane) orelse {
+                stream.close();
+                continue;
+            };
+            target_pane.addClient(client);
+            client.sendWelcome() catch |err| {
+                log.warn("failed to send welcome: {}", .{err});
+                client.deinit();
+                continue;
+            };
+            var client_thread = std.Thread.spawn(.{}, clientHandler, .{client}) catch |err| {
+                log.warn("failed to spawn client thread: {}", .{err});
+                client.deinit();
+                continue;
+            };
+            client_thread.detach();
+        } else |_| {}
+    }
+
     fn clientHandler(client: *Client) void {
         client.handleInput();
-        // Clean up on disconnect so we don't leave zombie clients in the pane's client list.
         client.deinit();
     }
 };
@@ -572,11 +753,26 @@ fn parseArgs(alloc: Allocator) !Args {
     // Skip program name
     _ = iter.next();
 
-    // Check for ssh subcommand as first argument
+    // Check for subcommands as first argument
     const first_arg = iter.next();
     if (first_arg) |arg| {
+        if (mem.eql(u8, arg, "new")) {
+            const name = iter.next() orelse {
+                std.log.err("ghosd new requires a name argument", .{});
+                std.log.err("Usage: ghosd new <name>", .{});
+                return error.MissingName;
+            };
+            return .{ .new = .{ .name = name } };
+        }
+        if (mem.eql(u8, arg, "attach")) {
+            const name = iter.next() orelse {
+                std.log.err("ghosd attach requires a name argument", .{});
+                std.log.err("Usage: ghosd attach <name>", .{});
+                return error.MissingName;
+            };
+            return .{ .attach = .{ .name = name } };
+        }
         if (mem.eql(u8, arg, "ssh")) {
-            // ghosd ssh <remote>
             const remote = iter.next() orelse {
                 std.log.err("ghosd ssh requires a remote argument", .{});
                 std.log.err("Usage: ghosd ssh <remote>", .{});
@@ -585,10 +781,12 @@ fn parseArgs(alloc: Allocator) !Args {
             return .{ .ssh = .{ .remote = remote } };
         }
 
-        // Not ssh - process first arg and remaining as daemon args
+        // start or daemon args: process first arg and remaining
         var args_list = std.ArrayList([]const u8).empty;
         try args_list.append(alloc, arg);
         while (iter.next()) |a| try args_list.append(alloc, a);
+
+        const is_start = mem.eql(u8, arg, "start");
 
         var i: usize = 0;
         while (i < args_list.items.len) : (i += 1) {
@@ -638,6 +836,9 @@ fn parseArgs(alloc: Allocator) !Args {
             // --terminal-id is accepted but unused for now (for remote ghosd invoked by ghosd ssh)
         }
         args_list.deinit(alloc);
+        if (is_start) {
+            return .{ .start = .{ .port = port, .bind_address = bind_address } };
+        }
         return .{ .daemon = .{ .port = port, .bind_address = bind_address } };
     }
 
@@ -646,16 +847,24 @@ fn parseArgs(alloc: Allocator) !Args {
 
 fn printHelp() void {
     const help_text =
-        \\ghosd - The Ghostty daemon
+        \\ghosd - The Ghostty daemon (tmux-like local server)
         \\
         \\Usage:
-        \\  ghosd [options]                    Run daemon (headless terminal server)
+        \\  ghosd [options]                    Run daemon (hosts all shells)
+        \\  ghosd start [options]              Same as above (explicit)
+        \\  ghosd new <name>                   Create named session and attach (mandatory name)
+        \\  ghosd attach <name>                Attach to existing named session (mandatory name)
         \\  ghosd ssh <remote>                 Switch current pane to remote (Ghostty manages SSH)
         \\
         \\Daemon options:
         \\  --port=PORT, -p PORT    Port to listen on (default: 12345)
         \\  --bind=ADDR, -b ADDR   Address to bind to (default: 0.0.0.0)
         \\  --help, -h              Show this help
+        \\
+        \\ghosd new / attach:
+        \\  Connects to the local ghosd daemon (starting it if needed), then creates a
+        \\  new named session (new) or attaches to an existing one (attach). Uses a
+        \\  Unix socket at $XDG_RUNTIME_DIR/ghosd/socket or /tmp/ghosd-<uid>/socket.
         \\
         \\ghosd ssh:
         \\  Emits OSC 555;<remote> to tell Ghostty to switch the current pane to the
@@ -666,11 +875,165 @@ fn printHelp() void {
         \\Connect to daemon: ghostty --connect=HOST:PORT
         \\
     ;
-    var buffer: [1024]u8 = undefined;
+    var buffer: [2048]u8 = undefined;
     var stdout_writer = std.fs.File.stdout().writer(&buffer);
     const stdout = &stdout_writer.interface;
     stdout.writeAll(help_text) catch {};
     stdout.flush() catch {};
+}
+
+/// Try to connect to the local daemon Unix socket. Returns the stream or error.
+fn connectToLocalDaemon(socket_path: []const u8) !std.net.Stream {
+    return std.net.connectUnixSocket(socket_path);
+}
+
+/// Start the local daemon in the background (if not already running), then connect.
+/// Waits up to ~5s for the socket to appear.
+fn connectToLocalDaemonOrStart(alloc: Allocator, socket_path: []const u8) !std.net.Stream {
+    const timeout_ns = 5 * std.time.ns_per_s;
+    const poll_interval_ns = 50 * std.time.ns_per_ms;
+    var elapsed: i64 = 0;
+    while (elapsed < timeout_ns) {
+        if (connectToLocalDaemon(socket_path)) |stream| {
+            return stream;
+        } else |_| {}
+        // Try to start daemon on first failure
+        if (elapsed == 0) {
+            var child = std.process.Child.init(&.{ "ghosd" }, alloc);
+            child.stdin_behavior = .Ignore;
+            child.stdout_behavior = .Ignore;
+            child.stderr_behavior = .Ignore;
+            child.spawn() catch break;
+            child.stdin = null;
+            child.stdout = null;
+            child.stderr = null;
+        }
+        std.Thread.sleep(poll_interval_ns);
+        elapsed += poll_interval_ns;
+    }
+    return connectToLocalDaemon(socket_path);
+}
+
+/// Put stdin in raw mode; returns previous termios. Call restoreStdinTermios to restore.
+fn rawStdin() !posix.termios {
+    const fd = posix.STDIN_FILENO;
+    const term = try posix.tcgetattr(fd);
+    var raw = term;
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    try posix.tcsetattr(fd, .FLUSH, raw);
+    return term;
+}
+
+/// Restore stdin termios (e.g. after rawStdin).
+fn restoreStdinTermios(term: posix.termios) void {
+    posix.tcsetattr(posix.STDIN_FILENO, .NOW, term) catch {};
+}
+
+/// Run local client: send "new <name>\n" or "attach <name>\n", then pump terminal I/O.
+fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
+    defer stream.close();
+    try stream.writeAll(command);
+    try stream.writeAll("\n");
+
+    const saved_term = rawStdin() catch |err| {
+        stream.close();
+        return err;
+    };
+    defer restoreStdinTermios(saved_term);
+
+    var read_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
+    var read_len: usize = 0;
+    var stdin_buf: [4096]u8 = undefined;
+
+    // Server sends welcome (version + resize) then streams output. We parse and forward.
+    // Read version byte first
+    var version_byte: [1]u8 = undefined;
+    var vn: usize = 0;
+    while (vn < 1) {
+        const n = stream.read(version_byte[vn..]) catch return error.ConnectionClosed;
+        if (n == 0) return error.ConnectionClosed;
+        vn += n;
+    }
+    if (version_byte[0] != ghosd_protocol.PROTOCOL_VERSION) return error.ProtocolVersionMismatch;
+
+    // Read initial resize (server sends it after version)
+    while (read_len < ghosd_protocol.HEADER_SIZE) {
+        const n = stream.read(read_buf[read_len..ghosd_protocol.HEADER_SIZE]) catch return error.ConnectionClosed;
+        if (n == 0) return error.ConnectionClosed;
+        read_len += n;
+    }
+    const header = ghosd_protocol.decodeHeader(read_buf[0..ghosd_protocol.HEADER_SIZE]) catch return error.InvalidMessage;
+    const total_msg_len = ghosd_protocol.HEADER_SIZE + header.payload_len;
+    while (read_len < total_msg_len) {
+        const n = stream.read(read_buf[read_len..total_msg_len]) catch return error.ConnectionClosed;
+        if (n == 0) return error.ConnectionClosed;
+        read_len += n;
+    }
+    if (header.msg_type != .resize) {} // ignore non-resize in welcome; we're already in raw mode
+
+    read_len = 0;
+    var poll_fds = [_]posix.pollfd{
+        .{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = stream.handle, .events = posix.POLL.IN, .revents = 0 },
+    };
+
+    client_loop: while (true) {
+        _ = posix.poll(&poll_fds, -1) catch break;
+        if (poll_fds[0].revents & posix.POLL.IN != 0) {
+            const n = posix.read(posix.STDIN_FILENO, &stdin_buf) catch break;
+            if (n == 0) break;
+            var send_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
+            const encoded_len = ghosd_protocol.encodeMessage(&send_buf, .input, stdin_buf[0..n]) catch break;
+            stream.writeAll(send_buf[0..encoded_len]) catch break;
+        }
+        if (poll_fds[1].revents & posix.POLL.IN != 0) {
+            while (read_len < ghosd_protocol.HEADER_SIZE) {
+                const n = stream.read(read_buf[read_len..ghosd_protocol.HEADER_SIZE]) catch break :client_loop;
+                if (n == 0) break :client_loop;
+                read_len += n;
+            }
+            if (read_len < ghosd_protocol.HEADER_SIZE) break;
+            const hdr = ghosd_protocol.decodeHeader(read_buf[0..ghosd_protocol.HEADER_SIZE]) catch break;
+            const msg_len = ghosd_protocol.HEADER_SIZE + hdr.payload_len;
+            while (read_len < msg_len) {
+                const n = stream.read(read_buf[read_len..msg_len]) catch break :client_loop;
+                if (n == 0) break :client_loop;
+                read_len += n;
+            }
+            if (read_len < msg_len) break;
+            const payload = read_buf[ghosd_protocol.HEADER_SIZE..msg_len];
+            switch (hdr.msg_type) {
+                .output => _ = posix.write(posix.STDOUT_FILENO, payload) catch {},
+                .session_ended => break :client_loop,
+                else => {},
+            }
+            if (read_len > msg_len) {
+                @memcpy(read_buf[0..], read_buf[msg_len..read_len]);
+                read_len -= msg_len;
+            } else {
+                read_len = 0;
+            }
+        }
+    }
+}
+
+fn runNew(alloc: Allocator, name: []const u8) !void {
+    const socket_path = try getDefaultSocketPath(alloc);
+    defer alloc.free(socket_path);
+    const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
+    const cmd = try std.fmt.allocPrint(alloc, "new {s}", .{name});
+    defer alloc.free(cmd);
+    try runLocalClient(stream, cmd);
+}
+
+fn runAttach(alloc: Allocator, name: []const u8) !void {
+    const socket_path = try getDefaultSocketPath(alloc);
+    defer alloc.free(socket_path);
+    const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
+    const cmd = try std.fmt.allocPrint(alloc, "attach {s}", .{name});
+    defer alloc.free(cmd);
+    try runLocalClient(stream, cmd);
 }
 
 /// Emit OSC 555;<remote> to tell Ghostty to switch the current pane to the named remote.
@@ -691,6 +1054,26 @@ fn emitOsc555Remote(remote: []const u8) !void {
 fn runSsh(remote: []const u8) !void {
     log.info("ghosd ssh: switching to remote {s}", .{remote});
     try emitOsc555Remote(remote);
+}
+
+fn runDaemonMode(alloc: Allocator, port: u16, bind_address: []const u8) !void {
+    std.log.info("ghosd starting (ghostty version {s})", .{build_options.app_version_string});
+
+    var daemon = try Daemon.init(alloc, port, bind_address);
+    defer daemon.deinit();
+
+    var env = internal_os.getEnvMap(alloc) catch null;
+    if (env) |*env_map| {
+        defer env_map.deinit();
+        if (env_map.get("GHOSTTY_RESOURCES_DIR")) |resources_dir| {
+            daemon.resources_dir = alloc.dupe(u8, resources_dir) catch null;
+        }
+    }
+
+    daemon.run() catch |err| {
+        std.log.err("daemon error: {}", .{err});
+        posix.exit(1);
+    };
 }
 
 // (ensureRemoteGhosd, findLocalGhosdBinary, ensureRemoteGhosdByCopy moved to Ghostty ghosd_client.zig)
@@ -719,27 +1102,25 @@ pub fn main() !void {
                 posix.exit(1);
             };
         },
-        .daemon => |daemon_args| {
-            defer if (daemon_args.bind_address.ptr != DEFAULT_BIND.ptr) alloc.free(daemon_args.bind_address);
-
-            std.log.info("ghosd starting (ghostty version {s})", .{build_options.app_version_string});
-
-            var daemon = try Daemon.init(alloc, daemon_args.port, daemon_args.bind_address);
-            defer daemon.deinit();
-
-            // Get resources dir if available (for shell integration etc)
-            var env = internal_os.getEnvMap(alloc) catch null;
-            if (env) |*env_map| {
-                defer env_map.deinit();
-                if (env_map.get("GHOSTTY_RESOURCES_DIR")) |resources_dir| {
-                    daemon.resources_dir = alloc.dupe(u8, resources_dir) catch null;
-                }
-            }
-
-            daemon.run() catch |err| {
-                std.log.err("daemon error: {}", .{err});
+        .new => |new_args| {
+            runNew(alloc, new_args.name) catch |err| {
+                std.log.err("ghosd new error: {}", .{err});
                 posix.exit(1);
             };
+        },
+        .attach => |attach_args| {
+            runAttach(alloc, attach_args.name) catch |err| {
+                std.log.err("ghosd attach error: {}", .{err});
+                posix.exit(1);
+            };
+        },
+        .daemon => |daemon_args| {
+            defer if (daemon_args.bind_address.ptr != DEFAULT_BIND.ptr) alloc.free(daemon_args.bind_address);
+            try runDaemonMode(alloc, daemon_args.port, daemon_args.bind_address);
+        },
+        .start => |start_args| {
+            defer if (start_args.bind_address.ptr != DEFAULT_BIND.ptr) alloc.free(start_args.bind_address);
+            try runDaemonMode(alloc, start_args.port, start_args.bind_address);
         },
     }
 }

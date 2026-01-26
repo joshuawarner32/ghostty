@@ -124,6 +124,16 @@ feature rich.
 The Mac and Linux (build with GTK) apps support multi-window, tabbing, and
 splits.
 
+#### ghosd – tmux-like local daemon
+
+Ghostty includes **ghosd**, a headless daemon that can act as a tmux-style
+session server. Run `ghosd` or `ghosd start` to start a local daemon that
+hosts all shells. Use `ghosd new <name>` to create a named session and attach
+to it, or `ghosd attach <name>` to attach to an existing session (each
+requires a mandatory name). The daemon listens on a Unix socket at
+`$XDG_RUNTIME_DIR/ghosd/socket` or `/tmp/ghosd-<uid>/socket`. If the daemon
+is not running, `ghosd new` and `ghosd attach` will start it automatically.
+
 #### Native Platform Experiences
 
 Ghostty is a cross-platform terminal emulator but we don't aim for a
