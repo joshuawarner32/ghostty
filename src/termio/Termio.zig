@@ -345,7 +345,7 @@ pub fn threadEnter(
 
     // Setup our backend
     try self.backend.threadEnter(self.alloc, self, data);
-    errdefer self.backend.threadExit(data);
+    errdefer self.backend.threadExit(self.alloc, data);
 
     // If we have inputs, then queue them all up.
     for (inputs orelse &.{}) |input| switch (input) {
@@ -371,7 +371,7 @@ pub fn threadEnter(
 }
 
 pub fn threadExit(self: *Termio, data: *ThreadData) void {
-    self.backend.threadExit(data);
+    self.backend.threadExit(self.alloc, data);
 }
 
 /// Send a message to the the mailbox. Depending on the mailbox type in
@@ -500,16 +500,16 @@ pub fn resize(
     self.renderer_wakeup.notify() catch {};
 }
 
-/// Connect this pane to ghosd at host:port (OSC 555). When the user runs
-/// `ghosd ssh`, ghosd emits OSC 555;127.0.0.1:local_port to switch this pane
-/// to show the remote shell. Only supported by the exec backend.
+/// Connect this pane to remote ghosd via SSH (OSC 555;<remote>). When the user runs
+/// `ghosd ssh <remote>`, ghosd emits OSC 555;<remote>; Ghostty manages SSH, runs ghosd
+/// on the remote, and reconnects on disconnect. Only supported by the exec backend.
 pub fn connectGhosd(
     self: *Termio,
     td: *ThreadData,
-    host_port: []const u8,
+    remote_name: []const u8,
 ) !void {
     switch (self.backend) {
-        .exec => try termio.Exec.connectGhosd(self.alloc, self, td, host_port),
+        .exec => try termio.Exec.connectGhosd(self.alloc, self, td, remote_name),
     }
 }
 
@@ -517,7 +517,7 @@ pub fn connectGhosd(
 /// empty data, or when ghosd sends session_ended). Idempotent.
 pub fn disconnectGhosd(self: *Termio, td: *ThreadData) void {
     switch (self.backend) {
-        .exec => termio.Exec.disconnectGhosd(td),
+        .exec => termio.Exec.disconnectGhosd(self.alloc, td),
     }
 }
 

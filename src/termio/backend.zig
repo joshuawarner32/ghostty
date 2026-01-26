@@ -46,9 +46,9 @@ pub const Backend = union(Kind) {
         }
     }
 
-    pub fn threadExit(self: *Backend, td: *termio.Termio.ThreadData) void {
+    pub fn threadExit(self: *Backend, alloc: Allocator, td: *termio.Termio.ThreadData) void {
         switch (self.*) {
-            .exec => |*exec| exec.threadExit(td),
+            .exec => |*exec| exec.threadExit(alloc, td),
         }
     }
 

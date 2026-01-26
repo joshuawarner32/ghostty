@@ -26,6 +26,7 @@ const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const EnvMap = std.process.EnvMap;
 const ghosd_protocol = @import("../ghosd.zig").protocol;
+const ghosd_client = @import("../ghosd_client.zig");
 const PasswdEntry = internal_os.passwd.Entry;
 const windows = internal_os.windows;
 
@@ -199,13 +200,13 @@ pub fn threadEnter(
     }
 }
 
-pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
+pub fn threadExit(self: *Exec, alloc: Allocator, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
 
     // If we're connected to ghosd (OSC 555), disconnect first. This joins the
     // ghosd read thread and stops suppressing PTY output.
-    disconnectGhosd(td);
+    disconnectGhosd(alloc, td);
 
     if (exec.exited) self.subprocess.externalExit();
     self.subprocess.stop();
@@ -292,14 +293,14 @@ pub fn resize(
     }
 }
 
-/// Connect this pane to ghosd at host:port (from OSC 555). Suppresses local PTY output
-/// and shows the remote ghosd's shell instead. Called when user runs `ghosd ssh` and
-/// ghosd emits OSC 555;host:port.
+/// Connect this pane to remote ghosd via SSH (from OSC 555;<remote>). Suppresses local PTY output
+/// and shows the remote ghosd's shell. Called when user runs `ghosd ssh <remote>` and
+/// ghosd emits OSC 555;<remote>. Ghostty manages SSH, runs ghosd on the remote, and reconnects on disconnect.
 pub fn connectGhosd(
     alloc: Allocator,
     io: *termio.Termio,
     td: *termio.Termio.ThreadData,
-    host_port: []const u8,
+    remote_name: []const u8,
 ) !void {
     if (builtin.os.tag == .windows) {
         log.warn("ghosd connect not supported on Windows", .{});
@@ -310,28 +311,20 @@ pub fn connectGhosd(
     const exec = &td.backend.exec;
 
     if (exec.ghosd_stream != null) {
-        disconnectGhosd(td);
+        disconnectGhosd(alloc, td);
     }
 
-    // Parse host:port
-    const colon = std.mem.lastIndexOfScalar(u8, host_port, ':') orelse {
-        log.warn("ghosd connect: invalid host:port format: {s}", .{host_port});
-        return error.InvalidHostPort;
-    };
-    const host = host_port[0..colon];
-    const port_str = host_port[colon + 1 ..];
-    const port = std.fmt.parseInt(u16, port_str, 10) catch {
-        log.warn("ghosd connect: invalid port in {s}", .{host_port});
-        return error.InvalidHostPort;
-    };
-
-    // Connect to ghosd. Use std.net.tcpConnectToHost which handles resolution
-    // and connection (Zig 0.15+ API; Address.connect was removed).
-    var stream = std.net.tcpConnectToHost(alloc, host, port) catch |err| {
-        log.warn("ghosd connect: failed to connect to {s}: {}", .{ host_port, err });
+    // Connect via SSH: ghosd_client spawns ssh, ensures ghosd on remote, forwards port, returns stream+child.
+    var conn = ghosd_client.connectToRemote(alloc, remote_name, &[0][]const u8{}) catch |err| {
+        log.warn("ghosd connect: failed to connect to remote {s}: {}", .{ remote_name, err });
         return err;
     };
-    errdefer stream.close();
+    errdefer {
+        conn.stream.close();
+        if (conn.child.kill()) |_| {} else |_| _ = conn.child.wait() catch {};
+    }
+
+    var stream = conn.stream;
 
     // Read protocol version byte (ghosd sends this on connect)
     var version_buf: [1]u8 = undefined;
@@ -364,7 +357,6 @@ pub fn connectGhosd(
         var drain_buf: [256]u8 = undefined;
         var to_read = @min(header.payload_len, drain_buf.len);
         _ = stream.read(drain_buf[0..to_read]) catch {};
-        // If payload is larger than our drain buffer, read the rest in chunks
         var remaining = header.payload_len - to_read;
         while (remaining > 0) {
             to_read = @min(remaining, drain_buf.len);
@@ -387,31 +379,39 @@ pub fn connectGhosd(
         posix.close(ghosd_pipe[1]);
     }
 
-    // Spawn ghosd read thread
+    // Spawn ghosd read thread (pass td for reconnect: read thread reads exec.ghosd_remote_name on close)
     const ghosd_read_thread = try std.Thread.spawn(.{}, GhosdReadThread.threadMain, .{
         stream,
         io,
         alloc,
         ghosd_pipe[0],
+        td,
     });
     ghosd_read_thread.setName("ghosd-reader") catch {};
 
-    // Both we and the read thread hold the stream (struct copy shares the fd). We close it in disconnectGhosd.
+    // Free previous ghosd_remote_name if reconnecting
+    if (exec.ghosd_remote_name) |name| alloc.free(name);
+    exec.ghosd_remote_name = alloc.dupe(u8, remote_name) catch |err| {
+        posix.close(ghosd_pipe[0]);
+        posix.close(ghosd_pipe[1]);
+        if (conn.child.kill()) |_| {} else |_| _ = conn.child.wait() catch {};
+        conn.stream.close();
+        return err;
+    };
 
     // Update exec state
     exec.ghosd_stream = stream;
+    exec.ghosd_ssh_child = conn.child;
     exec.ghosd_read_thread = ghosd_read_thread;
     exec.ghosd_read_thread_pipe = ghosd_pipe[1];
     exec.pty_suppress_output.store(true, .monotonic);
 
-    // read thread owns ghosd_pipe[0] and closes it on exit
-
-    log.info("ghosd: connected to {s}", .{host_port});
+    log.info("ghosd: connected to remote {s}", .{remote_name});
 }
 
 /// Disconnect from ghosd and return to showing local PTY output. Idempotent - safe to call
 /// when not connected.
-pub fn disconnectGhosd(td: *termio.Termio.ThreadData) void {
+pub fn disconnectGhosd(alloc: Allocator, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
 
@@ -435,6 +435,18 @@ pub fn disconnectGhosd(td: *termio.Termio.ThreadData) void {
     if (exec.ghosd_stream) |*stream| {
         stream.close();
         exec.ghosd_stream = null;
+    }
+
+    // Kill SSH child (Ghostty manages SSH for remote ghosd)
+    if (exec.ghosd_ssh_child) |*child| {
+        if (child.kill()) |_| {} else |_| _ = child.wait() catch {};
+        exec.ghosd_ssh_child = null;
+    }
+
+    // Free remote name (used for reconnect)
+    if (exec.ghosd_remote_name) |name| {
+        alloc.free(name);
+        exec.ghosd_remote_name = null;
     }
 
     log.info("ghosd: disconnected", .{});
@@ -499,9 +511,10 @@ fn sendGhosdResize(exec: *ThreadData, stream: *std.net.Stream, rows: u16, cols: 
 }
 
 /// Read thread for ghosd protocol. Reads framed messages and feeds output to the terminal.
-/// On session_ended or connection close, sends ghosd_pane disconnect message to return to local PTY.
+/// On session_ended: disconnect (clean exit). On connection close/error: reconnect if
+/// ghosd_remote_name is set, else disconnect.
 const GhosdReadThread = struct {
-    fn threadMain(stream: std.net.Stream, io: *termio.Termio, alloc: Allocator, quit_fd: posix.fd_t) void {
+    fn threadMain(stream: std.net.Stream, io: *termio.Termio, alloc: Allocator, quit_fd: posix.fd_t, td: *termio.Termio.ThreadData) void {
         defer posix.close(quit_fd);
 
         if (builtin.os.tag.isDarwin()) {
@@ -594,8 +607,17 @@ const GhosdReadThread = struct {
             }
         }
 
-        // Connection closed or error - notify to disconnect
-        io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = null } }, .unlocked);
+        // Connection closed or error - reconnect if we have ghosd_remote_name, else disconnect
+        const exec = &td.backend.exec;
+        if (exec.ghosd_remote_name) |name| {
+            const duped = alloc.dupe(u8, name) catch {
+                io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = null } }, .unlocked);
+                return;
+            };
+            io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = duped } }, .unlocked);
+        } else {
+            io.queueMessage(.{ .ghosd_pane = .{ .alloc = alloc, .connect = null } }, .unlocked);
+        }
     }
 };
 
@@ -879,6 +901,10 @@ pub const ThreadData = struct {
     ghosd_read_thread_pipe: posix.fd_t = undefined,
     /// Buffer for encoding ghosd protocol messages when sending input/resize.
     ghosd_send_buffer: [ghosd_protocol.HEADER_SIZE + 65536]u8 = undefined,
+    /// SSH child for remote ghosd (Ghostty manages SSH). Kill on disconnect.
+    ghosd_ssh_child: ?std.process.Child = null,
+    /// Remote name for reconnect when connection closes. Freed in disconnectGhosd.
+    ghosd_remote_name: ?[]const u8 = null,
 
     /// The timer to detect termios state changes.
     termios_timer: xev.Timer,
