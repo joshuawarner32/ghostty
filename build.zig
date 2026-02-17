@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) !void {
     // Can be built standalone via: zig build ghosd
     const ghosd_exe = try buildpkg.GhosttyGhosd.init(b, &config);
     if (config.target.result.os.tag != .windows) {
-        ghosd_step.dependOn(&ghosd_exe.exe.step);
+        ghosd_step.dependOn(&ghosd_exe.install_step.step);
         ghosd_exe.install();
     }
 

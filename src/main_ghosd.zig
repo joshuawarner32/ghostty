@@ -24,7 +24,69 @@ const internal_os = @import("os/main.zig");
 const Command = @import("Command.zig");
 const ghosd_protocol = @import("ghosd.zig").protocol;
 
+/// Route all log output to ~/.ghosd.log at debug level.
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .logFn = ghosdLogFn,
+};
+
+/// Custom log function that appends to ~/.ghosd.log with timestamps.
+fn ghosdLogFn(
+    comptime level: std.log.Level,
+    comptime scope: @TypeOf(.enum_literal),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    const level_str = comptime level.asText();
+    const scope_str = comptime if (@tagName(scope).len > 0 and
+        !std.mem.eql(u8, @tagName(scope), "default"))
+        "(" ++ @tagName(scope) ++ ") "
+    else
+        "";
+
+    const home = posix.getenv("HOME") orelse return;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home_slice = std.mem.sliceTo(home, 0);
+    const path = std.fmt.bufPrint(&path_buf, "{s}/.ghosd.log", .{home_slice}) catch return;
+
+    const f = blk: {
+        break :blk std.fs.cwd().openFile(path, .{ .mode = .read_write }) catch |err| {
+            if (err != error.FileNotFound) return;
+            _ = std.fs.cwd().createFile(path, .{ .read = true }) catch return;
+            break :blk std.fs.cwd().openFile(path, .{ .mode = .read_write }) catch return;
+        };
+    };
+    defer f.close();
+    f.seekFromEnd(0) catch return;
+
+    // Timestamp + PID + role
+    const pid = std.c.getpid();
+    const epoch_ms = std.time.milliTimestamp();
+    const sec = @divFloor(epoch_ms, 1000);
+    const ms: u64 = @intCast(@mod(epoch_ms, 1000));
+    var ts_buf: [96]u8 = undefined;
+    const ts = std.fmt.bufPrint(&ts_buf, "{d}.{d:0>3} [{d}/{c}]", .{ sec, ms, pid, process_role }) catch "?";
+    _ = f.write(ts) catch return;
+    _ = f.write(" ") catch return;
+
+    // Level + scope prefix
+    _ = f.write(level_str) catch return;
+    _ = f.write(": ") catch return;
+    _ = f.write(scope_str) catch return;
+
+    // Message
+    var msg_buf: [4096]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, format, args) catch |err| switch (err) {
+        error.NoSpaceLeft => &msg_buf,
+    };
+    _ = f.write(msg) catch return;
+    _ = f.write("\n") catch return;
+}
+
 const log = std.log.scoped(.ghosd);
+
+/// Process role for log prefixing: 's' = server/daemon, 'c' = client, '?' = unknown.
+var process_role: u8 = '?';
 
 /// Mode determined by parsing command-line arguments
 const Args = union(enum) {
@@ -38,8 +100,18 @@ const Args = union(enum) {
     },
     new: struct {
         name: []const u8,
+        detached: bool = false,
     },
     attach: struct {
+        name: []const u8,
+    },
+    send_keys: struct {
+        name: []const u8,
+        keys: []const u8,
+        /// When set, main must free this (used when keys came from joining multiple args)
+        keys_owned: ?[]const u8 = null,
+    },
+    capture_pane: struct {
         name: []const u8,
     },
     ssh: struct {
@@ -59,6 +131,9 @@ const DEFAULT_BIND: []const u8 = "0.0.0.0";
 /// Default terminal size for new panes
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
+
+/// Max bytes of PTY output kept per pane for capture-pane
+const CAPTURE_BUFFER_SIZE: usize = 65536;
 
 /// Return the default Unix socket path for the local daemon.
 /// Uses XDG_RUNTIME_DIR/ghosd/socket if set, else /tmp/ghosd-<uid>/socket.
@@ -97,6 +172,13 @@ const Pane = struct {
     clients: std.ArrayListUnmanaged(*Client) = .{},
     /// Mutex for clients list
     clients_mutex: std.Thread.Mutex = .{},
+    /// Ring buffer of recent PTY output for capture-pane
+    capture_buffer: [CAPTURE_BUFFER_SIZE]u8 = undefined,
+    /// Number of bytes currently stored (max CAPTURE_BUFFER_SIZE)
+    capture_len: usize = 0,
+    /// Next write position in capture_buffer (oldest byte at (tail - len + size) % size when len==size)
+    capture_tail: usize = 0,
+    capture_mutex: std.Thread.Mutex = .{},
     alloc: Allocator,
 
     pub fn init(alloc: Allocator, id: usize) !*Pane {
@@ -172,6 +254,8 @@ const Pane = struct {
             } else |_| {}
             break :shell_path default_shell;
         };
+
+        log.info("pane {}: starting shell: {s}", .{ self.id, shell_path });
 
         // Build command args: shell_path as argv[0], "-l" for login shell
         const shell_args = [_][:0]const u8{ shell_path, "-l" };
@@ -261,7 +345,9 @@ const Pane = struct {
                 };
 
                 if (bytes_read == 0) {
-                    // EOF - shell exited. Notify all connected clients so they can close.
+                    // EOF - shell exited
+                    log.info("pane {} shell exited (EOF on PTY master)", .{pane.id});
+                    // Notify all connected clients so they can close.
                     pane.clients_mutex.lock();
                     var j: usize = 0;
                     while (j < pane.clients.items.len) {
@@ -279,6 +365,15 @@ const Pane = struct {
                 }
 
                 const data = buffer[0..bytes_read];
+
+                // Append to capture ring buffer for capture-pane
+                pane.capture_mutex.lock();
+                for (data) |b| {
+                    pane.capture_buffer[pane.capture_tail] = b;
+                    pane.capture_tail = (pane.capture_tail + 1) % CAPTURE_BUFFER_SIZE;
+                    if (pane.capture_len < CAPTURE_BUFFER_SIZE) pane.capture_len += 1;
+                }
+                pane.capture_mutex.unlock();
 
                 // Frame as output message and broadcast to all connected clients
                 pane.clients_mutex.lock();
@@ -330,6 +425,22 @@ const Pane = struct {
             .ws_xpixel = cols * 8,
             .ws_ypixel = rows * 16,
         });
+    }
+
+    /// Return a copy of the pane's captured output (for capture-pane). Caller owns the returned slice.
+    pub fn getCapture(self: *Pane, alloc: Allocator) ![]const u8 {
+        self.capture_mutex.lock();
+        defer self.capture_mutex.unlock();
+        if (self.capture_len == 0) return &[0]u8{};
+        const out = try alloc.alloc(u8, self.capture_len);
+        const start = if (self.capture_len == CAPTURE_BUFFER_SIZE)
+            self.capture_tail
+        else
+            0;
+        for (0..self.capture_len) |i| {
+            out[i] = self.capture_buffer[(start + i) % CAPTURE_BUFFER_SIZE];
+        }
+        return out;
     }
 };
 
@@ -485,8 +596,6 @@ const Client = struct {
                 read_len = 0;
             }
         }
-
-        self.deinit();
     }
 };
 
@@ -551,6 +660,8 @@ const Daemon = struct {
     }
 
     pub fn run(self: *Daemon) !void {
+        log.info("daemon starting port={d}", .{self.port});
+
         // Create default pane for TCP (Ghostty --connect) backward compat
         const default_pane = try self.getOrCreateSession("default");
         _ = default_pane;
@@ -577,6 +688,8 @@ const Daemon = struct {
                 break :blk true;
             };
             if (dir_ok) {
+                // Remove stale socket file from a previous daemon run
+                std.fs.cwd().deleteFile(socket_path) catch {};
                 if (std.net.Address.initUnix(socket_path)) |unix_addr| {
                     const listen_ok = blk: {
                         const unix_server = unix_addr.listen(.{}) catch |err| {
@@ -671,7 +784,7 @@ const Daemon = struct {
         var unix_server = self.unix_listener orelse return;
         while (unix_server.accept()) |conn| {
             const stream = conn.stream;
-            var buf: [256]u8 = undefined;
+            var buf: [4096]u8 = undefined;
             var len: usize = 0;
             while (len < buf.len) {
                 const n = stream.read(buf[len..]) catch break;
@@ -687,10 +800,86 @@ const Daemon = struct {
                 stream.close();
                 continue;
             }
+
             var pane: ?*Pane = null;
-            if (mem.startsWith(u8, line, "new ")) {
-                const name = line["new ".len..];
+
+            // One-shot: send-keys, capture-pane
+            if (mem.startsWith(u8, line, "send-keys ")) {
+                const rest = line["send-keys ".len..];
+                const first_space = mem.indexOfScalar(u8, rest, ' ');
+                const name = if (first_space) |i| rest[0..i] else rest;
+                const keys = if (first_space) |i| std.mem.trim(u8, rest[i + 1 ..], &std.ascii.whitespace) else "";
                 if (name.len == 0) {
+                    stream.writeAll("error send-keys requires session name\n") catch {};
+                    stream.close();
+                    continue;
+                }
+                self.panes_mutex.lock();
+                const send_pane = self.sessions.get(name);
+                self.panes_mutex.unlock();
+                if (send_pane == null) {
+                    log.debug("unix send-keys session not found={s}", .{name});
+                    stream.writeAll("error session not found\n") catch {};
+                    stream.close();
+                    continue;
+                }
+                send_pane.?.write(keys) catch |err| {
+                    log.warn("send-keys write failed: {}", .{err});
+                    stream.writeAll("error write failed\n") catch {};
+                    stream.close();
+                    continue;
+                };
+                log.debug("unix send-keys session={s} len={d}", .{ name, keys.len });
+                stream.writeAll("ok\n") catch {};
+                stream.close();
+                continue;
+            }
+            if (mem.startsWith(u8, line, "capture-pane ")) {
+                const name = std.mem.trim(u8, line["capture-pane ".len..], &std.ascii.whitespace);
+                if (name.len == 0) {
+                    stream.writeAll("error capture-pane requires session name\n") catch {};
+                    stream.close();
+                    continue;
+                }
+                self.panes_mutex.lock();
+                const cap_pane = self.sessions.get(name);
+                self.panes_mutex.unlock();
+                if (cap_pane == null) {
+                    log.debug("unix capture-pane session not found={s}", .{name});
+                    stream.writeAll("error session not found\n") catch {};
+                    stream.close();
+                    continue;
+                }
+                const content = cap_pane.?.getCapture(self.alloc) catch |err| {
+                    log.warn("capture-pane getCapture failed: {}", .{err});
+                    stream.writeAll("error capture failed\n") catch {};
+                    stream.close();
+                    continue;
+                };
+                defer self.alloc.free(content);
+                log.debug("unix capture-pane session={s} len={d}", .{ name, content.len });
+                stream.writeAll("ok\n") catch {};
+                stream.writeAll(content) catch {};
+                stream.close();
+                continue;
+            }
+
+            if (mem.startsWith(u8, line, "new ")) {
+                const rest = line["new ".len..];
+                const detached = mem.endsWith(u8, rest, " --detached");
+                const name = std.mem.trim(u8, if (detached) rest[0 .. rest.len - " --detached".len] else rest, &std.ascii.whitespace);
+                if (name.len == 0) {
+                    stream.close();
+                    continue;
+                }
+                if (detached) {
+                    _ = self.getOrCreateSession(name) catch |err| {
+                        log.warn("unix new --detached failed: {}", .{err});
+                        stream.close();
+                        continue;
+                    };
+                    log.debug("unix new --detached session={s}", .{name});
+                    stream.writeAll("ok\n") catch {};
                     stream.close();
                     continue;
                 }
@@ -699,6 +888,7 @@ const Daemon = struct {
                     stream.close();
                     continue;
                 };
+                log.debug("unix new session={s}", .{name});
             } else if (mem.startsWith(u8, line, "attach ")) {
                 const name = line["attach ".len..];
                 if (name.len == 0) {
@@ -710,9 +900,11 @@ const Daemon = struct {
                 self.panes_mutex.unlock();
                 if (pane == null) {
                     log.info("attach: session '{s}' not found", .{name});
+                    stream.writeAll("error: session not found\n") catch {};
                     stream.close();
                     continue;
                 }
+                log.debug("unix attach session={s}", .{name});
             } else {
                 stream.close();
                 continue;
@@ -722,12 +914,27 @@ const Daemon = struct {
                 stream.close();
                 continue;
             };
-            target_pane.addClient(client);
+            // Send welcome and replay scrollback BEFORE adding client to
+            // the pane's live output list, so replay is not interleaved.
             client.sendWelcome() catch |err| {
                 log.warn("failed to send welcome: {}", .{err});
                 client.deinit();
                 continue;
             };
+            // Replay the capture buffer so the attaching client sees existing
+            // terminal content (scrollback, prompt, previous output).
+            if (target_pane.getCapture(self.alloc)) |capture| {
+                defer if (capture.len > 0) self.alloc.free(capture);
+                if (capture.len > 0) {
+                    log.debug("replaying {d} bytes of scrollback to client", .{capture.len});
+                    client.sendOutput(capture) catch |err| {
+                        log.warn("failed to send capture replay: {}", .{err});
+                    };
+                }
+            } else |err| {
+                log.warn("failed to get capture for replay: {}", .{err});
+            }
+            target_pane.addClient(client);
             var client_thread = std.Thread.spawn(.{}, clientHandler, .{client}) catch |err| {
                 log.warn("failed to spawn client thread: {}", .{err});
                 client.deinit();
@@ -759,10 +966,33 @@ fn parseArgs(alloc: Allocator) !Args {
         if (mem.eql(u8, arg, "new")) {
             const name = iter.next() orelse {
                 std.log.err("ghosd new requires a name argument", .{});
-                std.log.err("Usage: ghosd new <name>", .{});
+                std.log.err("Usage: ghosd new <name> [--detached]", .{});
                 return error.MissingName;
             };
-            return .{ .new = .{ .name = name } };
+            const detached = if (iter.next()) |a| mem.eql(u8, a, "--detached") else false;
+            return .{ .new = .{ .name = name, .detached = detached } };
+        }
+        if (mem.eql(u8, arg, "send-keys")) {
+            const name = iter.next() orelse {
+                std.log.err("ghosd send-keys requires session name and keys", .{});
+                std.log.err("Usage: ghosd send-keys <name> <keys>...", .{});
+                return error.MissingSendKeysArgs;
+            };
+            var keys_parts = try std.ArrayList([]const u8).initCapacity(alloc, 8);
+            defer keys_parts.deinit(alloc);
+            while (iter.next()) |k| try keys_parts.append(alloc, k);
+            const keys = if (keys_parts.items.len == 0) ""
+            else if (keys_parts.items.len == 1) keys_parts.items[0]
+            else std.mem.join(alloc, " ", keys_parts.items) catch "";
+            return .{ .send_keys = .{ .name = name, .keys = keys, .keys_owned = if (keys_parts.items.len > 1) keys else null } };
+        }
+        if (mem.eql(u8, arg, "capture-pane")) {
+            const name = iter.next() orelse {
+                std.log.err("ghosd capture-pane requires a name argument", .{});
+                std.log.err("Usage: ghosd capture-pane <name>", .{});
+                return error.MissingName;
+            };
+            return .{ .capture_pane = .{ .name = name } };
         }
         if (mem.eql(u8, arg, "attach")) {
             const name = iter.next() orelse {
@@ -779,6 +1009,13 @@ fn parseArgs(alloc: Allocator) !Args {
                 return error.MissingRemote;
             };
             return .{ .ssh = .{ .remote = remote } };
+        }
+
+        // Only "start" and flag-style args are valid here; reject unknown subcommands.
+        if (!mem.eql(u8, arg, "start") and !mem.startsWith(u8, arg, "-")) {
+            std.log.err("unknown command: {s}", .{arg});
+            std.log.err("Run 'ghosd --help' for usage.", .{});
+            return error.UnknownCommand;
         }
 
         // start or daemon args: process first arg and remaining
@@ -852,9 +1089,11 @@ fn printHelp() void {
         \\Usage:
         \\  ghosd [options]                    Run daemon (hosts all shells)
         \\  ghosd start [options]              Same as above (explicit)
-        \\  ghosd new <name>                   Create named session and attach (mandatory name)
-        \\  ghosd attach <name>                Attach to existing named session (mandatory name)
-        \\  ghosd ssh <remote>                 Switch current pane to remote (Ghostty manages SSH)
+        \\  ghosd new <name> [--detached]      Create named session and attach (or create only if --detached)
+        \\  ghosd attach <name>               Attach to existing named session (mandatory name)
+        \\  ghosd send-keys <name> <keys>...   Send keys to session (one-shot)
+        \\  ghosd capture-pane <name>         Print pane output to stdout (one-shot)
+        \\  ghosd ssh <remote>                Switch current pane to remote (Ghostty manages SSH)
         \\
         \\Daemon options:
         \\  --port=PORT, -p PORT    Port to listen on (default: 12345)
@@ -865,6 +1104,11 @@ fn printHelp() void {
         \\  Connects to the local ghosd daemon (starting it if needed), then creates a
         \\  new named session (new) or attaches to an existing one (attach). Uses a
         \\  Unix socket at $XDG_RUNTIME_DIR/ghosd/socket or /tmp/ghosd-<uid>/socket.
+        \\
+        \\Keyboard shortcuts (while attached):
+        \\  Ctrl+B, d          Detach from session (session keeps running)
+        \\  Ctrl+B, r          Refresh screen (clear + replay captured output)
+        \\  Ctrl+B, Ctrl+B     Send literal Ctrl+B
         \\
         \\ghosd ssh:
         \\  Emits OSC 555;<remote> to tell Ghostty to switch the current pane to the
@@ -895,11 +1139,15 @@ fn connectToLocalDaemonOrStart(alloc: Allocator, socket_path: []const u8) !std.n
     var elapsed: i64 = 0;
     while (elapsed < timeout_ns) {
         if (connectToLocalDaemon(socket_path)) |stream| {
+            log.debug("client connected to daemon", .{});
             return stream;
         } else |_| {}
         // Try to start daemon on first failure
         if (elapsed == 0) {
-            var child = std.process.Child.init(&.{ "ghosd" }, alloc);
+            log.debug("client starting daemon", .{});
+            var self_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const self_path = std.fs.selfExePath(&self_buf) catch break;
+            var child = std.process.Child.init(&.{self_path}, alloc);
             child.stdin_behavior = .Ignore;
             child.stdout_behavior = .Ignore;
             child.stderr_behavior = .Ignore;
@@ -912,6 +1160,57 @@ fn connectToLocalDaemonOrStart(alloc: Allocator, socket_path: []const u8) !std.n
         elapsed += poll_interval_ns;
     }
     return connectToLocalDaemon(socket_path);
+}
+
+/// Write a formatted message to stderr (for user-visible client status messages).
+fn stderrMsg(comptime fmt: []const u8, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    _ = posix.write(posix.STDERR_FILENO, msg) catch {};
+}
+
+/// Format a byte slice as a human-readable escaped string for debug logging.
+/// Printable ASCII is rendered as-is; common control chars use named escapes
+/// (\n, \r, \t, \\); everything else uses \xHH notation.
+fn fmtBytesEscaped(data: []const u8, out: []u8) []const u8 {
+    var pos: usize = 0;
+    for (data) |b| {
+        switch (b) {
+            '\n' => pos = appendLiteral(out, pos, "\\n"),
+            '\r' => pos = appendLiteral(out, pos, "\\r"),
+            '\t' => pos = appendLiteral(out, pos, "\\t"),
+            '\\' => pos = appendLiteral(out, pos, "\\\\"),
+            0x20...0x5b, 0x5d...0x7e => {
+                if (pos < out.len) {
+                    out[pos] = b;
+                    pos += 1;
+                }
+            },
+            else => {
+                // \xFF format
+                const hex = "0123456789ABCDEF";
+                if (pos + 4 <= out.len) {
+                    out[pos] = '\\';
+                    out[pos + 1] = 'x';
+                    out[pos + 2] = hex[b >> 4];
+                    out[pos + 3] = hex[b & 0x0F];
+                    pos += 4;
+                }
+            },
+        }
+    }
+    return out[0..pos];
+}
+
+fn appendLiteral(out: []u8, pos: usize, literal: []const u8) usize {
+    var p = pos;
+    for (literal) |c| {
+        if (p < out.len) {
+            out[p] = c;
+            p += 1;
+        }
+    }
+    return p;
 }
 
 /// Put stdin in raw mode; returns previous termios. Call restoreStdinTermios to restore.
@@ -930,30 +1229,64 @@ fn restoreStdinTermios(term: posix.termios) void {
     posix.tcsetattr(posix.STDIN_FILENO, .NOW, term) catch {};
 }
 
+/// Ctrl+B is the prefix key for client shortcuts (like tmux's Ctrl+B).
+const PREFIX_KEY: u8 = 0x02; // Ctrl+B (legacy encoding)
+/// Kitty keyboard protocol encodes Ctrl+B as CSI 98;5u ("\x1B[98;5u").
+const KITTY_PREFIX_SEQ = "\x1b[98;5u";
+
+/// Check if the Kitty keyboard prefix sequence starts at position `pos` in `buf`.
+fn isKittyPrefixAt(buf: []const u8, pos: usize) bool {
+    if (pos + KITTY_PREFIX_SEQ.len > buf.len) return false;
+    return mem.eql(u8, buf[pos..][0..KITTY_PREFIX_SEQ.len], KITTY_PREFIX_SEQ);
+}
+
 /// Run local client: send "new <name>\n" or "attach <name>\n", then pump terminal I/O.
-fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
+/// Supports Ctrl+B prefix shortcuts:
+///   Ctrl+B, d  - detach from session (session keeps running)
+///   Ctrl+B, r  - refresh screen (clear + replay captured buffer)
+///   Ctrl+B, Ctrl+B - send literal Ctrl+B
+fn runLocalClient(alloc: Allocator, stream: std.net.Stream, command: []const u8, session_name: []const u8) !void {
     defer stream.close();
     try stream.writeAll(command);
     try stream.writeAll("\n");
+    log.debug("client entering runLocalClient cmd={s}", .{command});
 
     const saved_term = rawStdin() catch |err| {
-        stream.close();
+        log.err("rawStdin failed: {}", .{err});
         return err;
     };
+    log.debug("client raw mode active", .{});
     defer restoreStdinTermios(saved_term);
 
     var read_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
     var read_len: usize = 0;
     var stdin_buf: [4096]u8 = undefined;
+    var prefix_active = false;
 
     // Server sends welcome (version + resize) then streams output. We parse and forward.
-    // Read version byte first
+    // Read version byte first. If the server sends a text error (first byte is printable
+    // ASCII rather than the binary protocol version), read the full error line and report it.
     var version_byte: [1]u8 = undefined;
     var vn: usize = 0;
     while (vn < 1) {
         const n = stream.read(version_byte[vn..]) catch return error.ConnectionClosed;
         if (n == 0) return error.ConnectionClosed;
         vn += n;
+    }
+    if (version_byte[0] >= 0x20 and version_byte[0] < 0x7f) {
+        // Server sent a text error instead of the protocol version byte.
+        var err_buf: [512]u8 = undefined;
+        err_buf[0] = version_byte[0];
+        var err_len: usize = 1;
+        while (err_len < err_buf.len) {
+            const n = stream.read(err_buf[err_len..]) catch break;
+            if (n == 0) break;
+            err_len += n;
+            if (mem.indexOfScalar(u8, err_buf[0..err_len], '\n') != null) break;
+        }
+        const err_msg = mem.trim(u8, err_buf[0..err_len], &std.ascii.whitespace);
+        stderrMsg("[ghosd] server: {s}\n", .{err_msg});
+        return error.ServerError;
     }
     if (version_byte[0] != ghosd_protocol.PROTOCOL_VERSION) return error.ProtocolVersionMismatch;
 
@@ -973,6 +1306,10 @@ fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
     if (header.msg_type != .resize) {} // ignore non-resize in welcome; we're already in raw mode
 
     read_len = 0;
+
+    // Notify user on stderr that we've attached
+    stderrMsg("[ghosd] attached to session \"{s}\"\n", .{session_name});
+
     var poll_fds = [_]posix.pollfd{
         .{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = stream.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -983,9 +1320,64 @@ fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
         if (poll_fds[0].revents & posix.POLL.IN != 0) {
             const n = posix.read(posix.STDIN_FILENO, &stdin_buf) catch break;
             if (n == 0) break;
-            var send_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
-            const encoded_len = ghosd_protocol.encodeMessage(&send_buf, .input, stdin_buf[0..n]) catch break;
-            stream.writeAll(send_buf[0..encoded_len]) catch break;
+
+            // Process input byte-by-byte for prefix key handling
+            if (n > 0) {
+                var esc_buf: [4096 * 4]u8 = undefined;
+                const escaped = fmtBytesEscaped(stdin_buf[0..n], &esc_buf);
+                log.debug("stdin: {d} bytes: \"{s}\"", .{ n, escaped });
+            }
+            var i: usize = 0;
+            while (i < n) {
+                if (prefix_active) {
+                    prefix_active = false;
+                    switch (stdin_buf[i]) {
+                        'd' => {
+                            // Detach: close connection, session keeps running
+                            log.info("detaching from session", .{});
+                            stderrMsg("[ghosd] detached from session \"{s}\"\n", .{session_name});
+                            break :client_loop;
+                        },
+                        'r' => {
+                            // Refresh: clear screen and replay capture buffer
+                            refreshScreen(alloc, session_name);
+                            i += 1;
+                            continue;
+                        },
+                        PREFIX_KEY => {
+                            // Send literal Ctrl+B
+                            var send_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
+                            const encoded_len = ghosd_protocol.encodeMessage(&send_buf, .input, &[1]u8{PREFIX_KEY}) catch break :client_loop;
+                            stream.writeAll(send_buf[0..encoded_len]) catch break :client_loop;
+                            i += 1;
+                            continue;
+                        },
+                        else => {
+                            // Unknown shortcut, ignore
+                            i += 1;
+                            continue;
+                        },
+                    }
+                }
+                if (stdin_buf[i] == PREFIX_KEY) {
+                    log.debug("PREFIX_KEY detected (legacy 0x02), activating prefix mode", .{});
+                    prefix_active = true;
+                    i += 1;
+                    continue;
+                }
+                if (isKittyPrefixAt(stdin_buf[0..n], i)) {
+                    log.debug("PREFIX_KEY detected (kitty CSI 98;5u), activating prefix mode", .{});
+                    prefix_active = true;
+                    i += KITTY_PREFIX_SEQ.len;
+                    continue;
+                }
+                // Find the next prefix key or end of buffer to batch-send
+                const start = i;
+                while (i < n and stdin_buf[i] != PREFIX_KEY and !isKittyPrefixAt(stdin_buf[0..n], i)) : (i += 1) {}
+                var send_buf: [PROTOCOL_BUFFER_SIZE]u8 = undefined;
+                const encoded_len = ghosd_protocol.encodeMessage(&send_buf, .input, stdin_buf[start..i]) catch break :client_loop;
+                stream.writeAll(send_buf[0..encoded_len]) catch break :client_loop;
+            }
         }
         if (poll_fds[1].revents & posix.POLL.IN != 0) {
             while (read_len < ghosd_protocol.HEADER_SIZE) {
@@ -1005,7 +1397,11 @@ fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
             const payload = read_buf[ghosd_protocol.HEADER_SIZE..msg_len];
             switch (hdr.msg_type) {
                 .output => _ = posix.write(posix.STDOUT_FILENO, payload) catch {},
-                .session_ended => break :client_loop,
+                .session_ended => {
+                    log.info("client received session_ended, exiting", .{});
+                    stderrMsg("[ghosd] session \"{s}\" ended\n", .{session_name});
+                    break :client_loop;
+                },
                 else => {},
             }
             if (read_len > msg_len) {
@@ -1018,22 +1414,158 @@ fn runLocalClient(stream: std.net.Stream, command: []const u8) !void {
     }
 }
 
-fn runNew(alloc: Allocator, name: []const u8) !void {
+/// Refresh screen: connect to daemon, request capture-pane, clear terminal, replay buffer.
+fn refreshScreen(alloc: Allocator, session_name: []const u8) void {
+    const socket_path = getDefaultSocketPath(alloc) catch return;
+    defer alloc.free(socket_path);
+    const cap_stream = connectToLocalDaemon(socket_path) catch return;
+    defer cap_stream.close();
+
+    // Send capture-pane request
+    const cmd = std.fmt.allocPrint(alloc, "capture-pane {s}\n", .{session_name}) catch return;
+    defer alloc.free(cmd);
+    cap_stream.writeAll(cmd) catch return;
+
+    // Read response: first line is "ok\n" or "error ...\n"
+    var line_buf: [4096]u8 = undefined;
+    var line_len: usize = 0;
+    while (line_len < line_buf.len) {
+        const r = cap_stream.read(line_buf[line_len..]) catch return;
+        if (r == 0) return;
+        line_len += r;
+        if (mem.indexOfScalar(u8, line_buf[0..line_len], '\n')) |i| {
+            const line = std.mem.trim(u8, line_buf[0..i], &std.ascii.whitespace);
+            if (!mem.startsWith(u8, line, "ok")) return;
+
+            // Clear screen: reset terminal state, move cursor home, clear display
+            _ = posix.write(posix.STDOUT_FILENO, "\x1b[H\x1b[2J") catch {};
+
+            // Write any content already buffered after the "ok\n"
+            const content_start = i + 1;
+            if (line_len > content_start) {
+                _ = posix.write(posix.STDOUT_FILENO, line_buf[content_start..line_len]) catch {};
+            }
+            break;
+        }
+    }
+
+    // Stream remaining capture content to stdout
+    while (cap_stream.read(line_buf[0..])) |r| {
+        if (r == 0) break;
+        _ = posix.write(posix.STDOUT_FILENO, line_buf[0..r]) catch {};
+    } else |_| {}
+}
+
+fn runNew(alloc: Allocator, name: []const u8, detached: bool) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
+    log.debug( "client connect", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
+    if (detached) {
+        defer stream.close();
+        const cmd = try std.fmt.allocPrint(alloc, "new {s} --detached", .{name});
+        defer alloc.free(cmd);
+        try stream.writeAll(cmd);
+        try stream.writeAll("\n");
+        var resp: [64]u8 = undefined;
+        var n: usize = 0;
+        while (n < resp.len) {
+            const r = stream.read(resp[n..]) catch return error.ConnectionClosed;
+            if (r == 0) return error.ConnectionClosed;
+            n += r;
+            if (mem.indexOfScalar(u8, resp[0..n], '\n')) |i| {
+                if (mem.startsWith(u8, resp[0..i], "ok")) {
+                    log.debug( "client new --detached session={s}", .{name});
+                    return;
+                }
+                return error.ServerError;
+            }
+        }
+        return error.ServerError;
+    }
     const cmd = try std.fmt.allocPrint(alloc, "new {s}", .{name});
     defer alloc.free(cmd);
-    try runLocalClient(stream, cmd);
+    log.debug( "client new session={s}", .{name});
+    try runLocalClient(alloc, stream, cmd, name);
 }
 
 fn runAttach(alloc: Allocator, name: []const u8) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
+    log.debug( "client connect", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
     const cmd = try std.fmt.allocPrint(alloc, "attach {s}", .{name});
     defer alloc.free(cmd);
-    try runLocalClient(stream, cmd);
+    log.debug( "client attach session={s}", .{name});
+    try runLocalClient(alloc, stream, cmd, name);
+}
+
+fn runSendKeys(alloc: Allocator, name: []const u8, keys: []const u8) !void {
+    const socket_path = try getDefaultSocketPath(alloc);
+    defer alloc.free(socket_path);
+    log.debug( "client connect send-keys", .{});
+    const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
+    defer stream.close();
+    const cmd = try std.fmt.allocPrint(alloc, "send-keys {s} {s}", .{ name, keys });
+    defer alloc.free(cmd);
+    try stream.writeAll(cmd);
+    try stream.writeAll("\n");
+    var resp: [128]u8 = undefined;
+    var n: usize = 0;
+    while (n < resp.len) {
+        const r = stream.read(resp[n..]) catch return error.ConnectionClosed;
+        if (r == 0) return error.ConnectionClosed;
+        n += r;
+        if (mem.indexOfScalar(u8, resp[0..n], '\n')) |i| {
+            const line = std.mem.trim(u8, resp[0..i], &std.ascii.whitespace);
+            if (mem.startsWith(u8, line, "ok")) {
+                log.debug( "client send-keys session={s} len={d}", .{ name, keys.len });
+                return;
+            }
+            if (mem.startsWith(u8, line, "error ")) {
+                log.debug( "client send-keys error {s}", .{line});
+                return error.ServerError;
+            }
+            return error.ServerError;
+        }
+    }
+    return error.ServerError;
+}
+
+fn runCapturePane(alloc: Allocator, name: []const u8) !void {
+    const socket_path = try getDefaultSocketPath(alloc);
+    defer alloc.free(socket_path);
+    log.debug( "client connect capture-pane", .{});
+    const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
+    defer stream.close();
+    const cmd = try std.fmt.allocPrint(alloc, "capture-pane {s}", .{name});
+    defer alloc.free(cmd);
+    try stream.writeAll(cmd);
+    try stream.writeAll("\n");
+    var line_buf: [4096]u8 = undefined;
+    var line_len: usize = 0;
+    const stdout = std.fs.File.stdout();
+    while (line_len < line_buf.len) {
+        const r = stream.read(line_buf[line_len..]) catch return error.ConnectionClosed;
+        if (r == 0) return error.ConnectionClosed;
+        line_len += r;
+        if (mem.indexOfScalar(u8, line_buf[0..line_len], '\n')) |i| {
+            const line = std.mem.trim(u8, line_buf[0..i], &std.ascii.whitespace);
+            if (mem.startsWith(u8, line, "error ")) {
+                log.debug( "client capture-pane error {s}", .{line});
+                return error.ServerError;
+            }
+            if (!mem.startsWith(u8, line, "ok")) return error.ServerError;
+            const content_start = i + 1;
+            if (line_len > content_start) _ = stdout.write(line_buf[content_start..line_len]) catch {};
+            break;
+        }
+    }
+    while (stream.read(line_buf[0..])) |r| {
+        if (r == 0) break;
+        _ = stdout.write(line_buf[0..r]) catch {};
+    } else |_| {}
+    log.debug( "client capture-pane session={s} done", .{name});
 }
 
 /// Emit OSC 555;<remote> to tell Ghostty to switch the current pane to the named remote.
@@ -1057,6 +1589,13 @@ fn runSsh(remote: []const u8) !void {
 }
 
 fn runDaemonMode(alloc: Allocator, port: u16, bind_address: []const u8) !void {
+    // Create a new session so the daemon is not killed when the spawning
+    // terminal closes (SIGHUP goes to the controlling terminal's process group).
+    const sid = std.c.setsid();
+    if (sid < 0) {
+        std.log.debug("setsid() failed (already session leader?), continuing", .{});
+    }
+
     std.log.info("ghosd starting (ghostty version {s})", .{build_options.app_version_string});
 
     var daemon = try Daemon.init(alloc, port, bind_address);
@@ -1085,6 +1624,17 @@ pub fn main() !void {
         posix.exit(1);
     }
 
+    // Ignore SIGPIPE so writing to a disconnected client returns EPIPE
+    // instead of killing the daemon process.
+    {
+        const sa: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.IGN },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(posix.SIG.PIPE, &sa, null);
+    }
+
     // Initialize minimal state - we don't need full ghostty init
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -1095,6 +1645,12 @@ pub fn main() !void {
         posix.exit(1);
     };
 
+    // Set process role for log prefixing before dispatching.
+    process_role = switch (args) {
+        .daemon, .start => 's',
+        else => 'c',
+    };
+
     switch (args) {
         .ssh => |ssh_args| {
             runSsh(ssh_args.remote) catch |err| {
@@ -1103,7 +1659,7 @@ pub fn main() !void {
             };
         },
         .new => |new_args| {
-            runNew(alloc, new_args.name) catch |err| {
+            runNew(alloc, new_args.name, new_args.detached) catch |err| {
                 std.log.err("ghosd new error: {}", .{err});
                 posix.exit(1);
             };
@@ -1111,6 +1667,19 @@ pub fn main() !void {
         .attach => |attach_args| {
             runAttach(alloc, attach_args.name) catch |err| {
                 std.log.err("ghosd attach error: {}", .{err});
+                posix.exit(1);
+            };
+        },
+        .send_keys => |send_args| {
+            defer if (send_args.keys_owned) |k| alloc.free(k);
+            runSendKeys(alloc, send_args.name, send_args.keys) catch |err| {
+                std.log.err("ghosd send-keys error: {}", .{err});
+                posix.exit(1);
+            };
+        },
+        .capture_pane => |cap_args| {
+            runCapturePane(alloc, cap_args.name) catch |err| {
+                std.log.err("ghosd capture-pane error: {}", .{err});
                 posix.exit(1);
             };
         },
