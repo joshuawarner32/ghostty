@@ -180,6 +180,12 @@ const Pane = struct {
     capture_tail: usize = 0,
     capture_mutex: std.Thread.Mutex = .{},
     alloc: Allocator,
+    /// Set to true when the shell process has exited (EOF on PTY master).
+    /// A dead pane should not be reused for new sessions.
+    dead: bool = false,
+    /// Back-reference to the owning daemon so the pane can remove itself
+    /// from the sessions map when the shell exits.
+    daemon: ?*Daemon = null,
 
     pub fn init(alloc: Allocator, id: usize) !*Pane {
         const self = try alloc.create(Pane);
@@ -337,30 +343,23 @@ const Pane = struct {
                 break;
             }
 
-            if (n > 0 and (poll_fds[0].revents & posix.POLL.IN) != 0) {
+            const master_revents = poll_fds[0].revents;
+            if (n > 0 and (master_revents & posix.POLL.IN) != 0) {
                 const bytes_read = posix.read(master_fd, &buffer) catch |err| {
                     if (err == error.ConnectionResetByPeer) break;
+                    // On Linux, reading PTY master after slave closes yields EIO.
+                    if (err == error.InputOutput) {
+                        log.info("pane {} shell exited (EIO on PTY master)", .{pane.id});
+                        pane.handleShellExited();
+                        break;
+                    }
                     log.warn("read error: {}", .{err});
                     continue;
                 };
 
                 if (bytes_read == 0) {
-                    // EOF - shell exited
                     log.info("pane {} shell exited (EOF on PTY master)", .{pane.id});
-                    // Notify all connected clients so they can close.
-                    pane.clients_mutex.lock();
-                    var j: usize = 0;
-                    while (j < pane.clients.items.len) {
-                        const client = pane.clients.items[j];
-                        client.sendSessionEnded() catch |err| {
-                            log.debug("failed to send session_ended to client: {}", .{err});
-                            // Remove dead client, don't increment j
-                            _ = pane.clients.orderedRemove(j);
-                            continue;
-                        };
-                        j += 1;
-                    }
-                    pane.clients_mutex.unlock();
+                    pane.handleShellExited();
                     break;
                 }
 
@@ -390,6 +389,10 @@ const Pane = struct {
                     };
                     i += 1;
                 }
+            } else if (n > 0 and (master_revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                log.info("pane {} shell exited (HUP/ERR on PTY master)", .{pane.id});
+                pane.handleShellExited();
+                break;
             }
         }
 
@@ -413,8 +416,29 @@ const Pane = struct {
         }
     }
 
+    fn handleShellExited(pane: *Pane) void {
+        pane.dead = true;
+
+        if (pane.daemon) |daemon| {
+            daemon.removeDeadPane(pane);
+        }
+
+        pane.clients_mutex.lock();
+        var j: usize = 0;
+        while (j < pane.clients.items.len) {
+            const client = pane.clients.items[j];
+            client.sendSessionEnded() catch |err| {
+                log.debug("failed to send session_ended to client: {}", .{err});
+                _ = pane.clients.orderedRemove(j);
+                continue;
+            };
+            j += 1;
+        }
+        pane.clients_mutex.unlock();
+    }
+
     pub fn write(self: *Pane, data: []const u8) !void {
-        if (self.shell_process == null) return;
+        if (self.dead or self.shell_process == null) return;
         _ = try posix.write(self.pty.master, data);
     }
 
@@ -663,8 +687,10 @@ const Daemon = struct {
         log.info("daemon starting port={d}", .{self.port});
 
         // Create default pane for TCP (Ghostty --connect) backward compat
-        const default_pane = try self.getOrCreateSession("default");
-        _ = default_pane;
+        {
+            const result = try self.getOrCreateSession("default");
+            if (result.old_capture) |cap| self.alloc.free(cap);
+        }
 
         // TCP listener for Ghostty --connect
         const address = try std.net.Address.parseIp(self.bind_address, self.port);
@@ -717,10 +743,18 @@ const Daemon = struct {
             log.info("client connected from {any}", .{conn.address});
 
             self.panes_mutex.lock();
-            const target_pane = self.sessions.get("default") orelse {
-                self.panes_mutex.unlock();
-                conn.stream.close();
-                continue;
+            const target_pane = blk: {
+                const p = self.sessions.get("default") orelse {
+                    self.panes_mutex.unlock();
+                    conn.stream.close();
+                    continue;
+                };
+                if (p.dead) {
+                    self.panes_mutex.unlock();
+                    conn.stream.close();
+                    continue;
+                }
+                break :blk p;
             };
             self.panes_mutex.unlock();
 
@@ -748,20 +782,53 @@ const Daemon = struct {
         }
     }
 
-    fn getOrCreateSession(self: *Daemon, name: []const u8) !*Pane {
-        self.panes_mutex.lock();
-        if (self.sessions.get(name)) |pane| {
-            self.panes_mutex.unlock();
-            return pane;
-        }
-        self.panes_mutex.unlock();
+    const SessionResult = struct {
+        pane: *Pane,
+        /// Captured scrollback from a dead pane that was replaced.
+        /// Caller owns this slice and must free it with the daemon allocator.
+        old_capture: ?[]const u8 = null,
+        /// The previous session's shell had exited (dead pane was replaced).
+        was_dead: bool = false,
+        /// A brand-new session was created (true for both dead-replacement and first-time).
+        is_new: bool = false,
+    };
 
-        const name_owned = try self.alloc.dupe(u8, name);
-        errdefer self.alloc.free(name_owned);
+    fn getOrCreateSession(self: *Daemon, name: []const u8) !SessionResult {
+        var old_capture: ?[]const u8 = null;
+        var was_dead = false;
+
+        self.panes_mutex.lock();
+        if (self.sessions.get(name)) |existing| {
+            if (!existing.dead) {
+                self.panes_mutex.unlock();
+                return .{ .pane = existing };
+            }
+            // Pane is dead; extract its scrollback before replacing it.
+            was_dead = true;
+            log.info("session \"{s}\" has dead pane, replacing", .{name});
+            self.panes_mutex.unlock();
+
+            // Grab scrollback from the dead pane (outside the mutex).
+            old_capture = existing.getCapture(self.alloc) catch |err| blk: {
+                log.warn("failed to get capture from dead pane: {}", .{err});
+                break :blk null;
+            };
+            // Zero-length captures are not useful.
+            if (old_capture != null and old_capture.?.len == 0) {
+                old_capture = null;
+            }
+
+            // Clean up the dead pane. The sessions map entry will be
+            // overwritten below with the new pane via getPtr.
+            existing.deinit();
+        } else {
+            self.panes_mutex.unlock();
+        }
 
         const pane = try Pane.init(self.alloc, self.next_pane_id);
         self.next_pane_id += 1;
         errdefer pane.deinit();
+        pane.daemon = self;
 
         try pane.startShell(self.resources_dir);
 
@@ -771,13 +838,45 @@ const Daemon = struct {
             pane.deinit();
             return err;
         };
-        self.sessions.put(name_owned, pane) catch |err| {
-            _ = self.panes.orderedRemove(self.panes.items.len - 1);
-            pane.deinit();
-            self.alloc.free(name_owned);
-            return err;
+
+        if (was_dead) {
+            // The key already exists in the map from the dead session.
+            // Just overwrite the value pointer; no new key allocation needed.
+            const ptr = self.sessions.getPtr(name).?;
+            ptr.* = pane;
+        } else {
+            const name_owned = try self.alloc.dupe(u8, name);
+            self.sessions.put(name_owned, pane) catch |err| {
+                _ = self.panes.orderedRemove(self.panes.items.len - 1);
+                pane.deinit();
+                self.alloc.free(name_owned);
+                return err;
+            };
+        }
+        return .{
+            .pane = pane,
+            .old_capture = old_capture,
+            .was_dead = was_dead,
+            .is_new = true,
         };
-        return pane;
+    }
+
+    /// Remove a dead pane from the panes list (but keep it in the sessions
+    /// map so its capture buffer remains accessible for scrollback replay).
+    /// Called from the pane's read thread when the shell exits.
+    fn removeDeadPane(self: *Daemon, pane: *Pane) void {
+        self.panes_mutex.lock();
+        defer self.panes_mutex.unlock();
+
+        // Remove from panes list only; the sessions map entry is kept
+        // so that getOrCreateSession can extract the scrollback later.
+        for (self.panes.items, 0..) |p, i| {
+            if (p == pane) {
+                log.info("pane {} shell exited, keeping dead session for scrollback", .{pane.id});
+                _ = self.panes.orderedRemove(i);
+                break;
+            }
+        }
     }
 
     fn unixAcceptLoop(self: *Daemon) void {
@@ -801,8 +900,6 @@ const Daemon = struct {
                 continue;
             }
 
-            var pane: ?*Pane = null;
-
             // One-shot: send-keys, capture-pane
             if (mem.startsWith(u8, line, "send-keys ")) {
                 const rest = line["send-keys ".len..];
@@ -817,7 +914,7 @@ const Daemon = struct {
                 self.panes_mutex.lock();
                 const send_pane = self.sessions.get(name);
                 self.panes_mutex.unlock();
-                if (send_pane == null) {
+                if (send_pane == null or send_pane.?.dead) {
                     log.debug("unix send-keys session not found={s}", .{name});
                     stream.writeAll("error session not found\n") catch {};
                     stream.close();
@@ -844,7 +941,7 @@ const Daemon = struct {
                 self.panes_mutex.lock();
                 const cap_pane = self.sessions.get(name);
                 self.panes_mutex.unlock();
-                if (cap_pane == null) {
+                if (cap_pane == null or cap_pane.?.dead) {
                     log.debug("unix capture-pane session not found={s}", .{name});
                     stream.writeAll("error session not found\n") catch {};
                     stream.close();
@@ -864,6 +961,10 @@ const Daemon = struct {
                 continue;
             }
 
+            var session_result: SessionResult = undefined;
+            var session_name: []const u8 = "";
+            var was_attach = false;
+
             if (mem.startsWith(u8, line, "new ")) {
                 const rest = line["new ".len..];
                 const detached = mem.endsWith(u8, rest, " --detached");
@@ -873,21 +974,23 @@ const Daemon = struct {
                     continue;
                 }
                 if (detached) {
-                    _ = self.getOrCreateSession(name) catch |err| {
+                    const result = self.getOrCreateSession(name) catch |err| {
                         log.warn("unix new --detached failed: {}", .{err});
                         stream.close();
                         continue;
                     };
+                    if (result.old_capture) |cap| self.alloc.free(cap);
                     log.debug("unix new --detached session={s}", .{name});
                     stream.writeAll("ok\n") catch {};
                     stream.close();
                     continue;
                 }
-                pane = self.getOrCreateSession(name) catch |err| {
+                session_result = self.getOrCreateSession(name) catch |err| {
                     log.warn("unix new session failed: {}", .{err});
                     stream.close();
                     continue;
                 };
+                session_name = name;
                 log.debug("unix new session={s}", .{name});
             } else if (mem.startsWith(u8, line, "attach ")) {
                 const name = line["attach ".len..];
@@ -895,21 +998,24 @@ const Daemon = struct {
                     stream.close();
                     continue;
                 }
-                self.panes_mutex.lock();
-                pane = self.sessions.get(name);
-                self.panes_mutex.unlock();
-                if (pane == null) {
-                    log.info("attach: session '{s}' not found", .{name});
-                    stream.writeAll("error: session not found\n") catch {};
+                // attach uses getOrCreateSession so that dead and
+                // non-existent sessions get a fresh shell automatically.
+                session_result = self.getOrCreateSession(name) catch |err| {
+                    log.warn("unix attach session failed: {}", .{err});
                     stream.close();
                     continue;
-                }
+                };
+                session_name = name;
+                was_attach = true;
                 log.debug("unix attach session={s}", .{name});
             } else {
                 stream.close();
                 continue;
             }
-            const target_pane = pane.?;
+
+            defer if (session_result.old_capture) |cap| self.alloc.free(cap);
+
+            const target_pane = session_result.pane;
             const client = Client.init(self.alloc, stream, target_pane) orelse {
                 stream.close();
                 continue;
@@ -921,8 +1027,33 @@ const Daemon = struct {
                 client.deinit();
                 continue;
             };
-            // Replay the capture buffer so the attaching client sees existing
-            // terminal content (scrollback, prompt, previous output).
+
+            // If the previous session's shell had exited, replay its
+            // scrollback so the user sees what was on screen before.
+            if (session_result.old_capture) |old_cap| {
+                log.debug("replaying {d} bytes of dead pane scrollback to client", .{old_cap.len});
+                client.sendOutput(old_cap) catch |err| {
+                    log.warn("failed to send dead pane scrollback: {}", .{err});
+                };
+            }
+
+            // Show a status message explaining what happened.
+            if (session_result.is_new) {
+                var msg_buf: [256]u8 = undefined;
+                const msg = if (session_result.was_dead)
+                    std.fmt.bufPrint(&msg_buf, "\r\n[ghosd] shell exited, starting new session \"{s}\"\r\n", .{session_name}) catch null
+                else if (was_attach)
+                    std.fmt.bufPrint(&msg_buf, "\r\n[ghosd] session \"{s}\" not found, creating new session\r\n", .{session_name}) catch null
+                else
+                    null;
+                if (msg) |m| {
+                    client.sendOutput(m) catch |err| {
+                        log.warn("failed to send status message: {}", .{err});
+                    };
+                }
+            }
+
+            // Replay the new pane's capture buffer (scrollback, prompt).
             if (target_pane.getCapture(self.alloc)) |capture| {
                 defer if (capture.len > 0) self.alloc.free(capture);
                 if (capture.len > 0) {
@@ -981,9 +1112,7 @@ fn parseArgs(alloc: Allocator) !Args {
             var keys_parts = try std.ArrayList([]const u8).initCapacity(alloc, 8);
             defer keys_parts.deinit(alloc);
             while (iter.next()) |k| try keys_parts.append(alloc, k);
-            const keys = if (keys_parts.items.len == 0) ""
-            else if (keys_parts.items.len == 1) keys_parts.items[0]
-            else std.mem.join(alloc, " ", keys_parts.items) catch "";
+            const keys = if (keys_parts.items.len == 0) "" else if (keys_parts.items.len == 1) keys_parts.items[0] else std.mem.join(alloc, " ", keys_parts.items) catch "";
             return .{ .send_keys = .{ .name = name, .keys = keys, .keys_owned = if (keys_parts.items.len > 1) keys else null } };
         }
         if (mem.eql(u8, arg, "capture-pane")) {
@@ -1169,6 +1298,12 @@ fn stderrMsg(comptime fmt: []const u8, args: anytype) void {
     _ = posix.write(posix.STDERR_FILENO, msg) catch {};
 }
 
+fn stdoutMsg(comptime fmt: []const u8, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    _ = posix.write(posix.STDOUT_FILENO, msg) catch {};
+}
+
 /// Format a byte slice as a human-readable escaped string for debug logging.
 /// Printable ASCII is rendered as-is; common control chars use named escapes
 /// (\n, \r, \t, \\); everything else uses \xHH notation.
@@ -1317,6 +1452,48 @@ fn runLocalClient(alloc: Allocator, stream: std.net.Stream, command: []const u8,
 
     client_loop: while (true) {
         _ = posix.poll(&poll_fds, -1) catch break;
+
+        // Process server messages FIRST so session_ended is handled
+        // before we try to forward more input to a dead pane.
+        const server_revents = poll_fds[1].revents;
+        if (server_revents & posix.POLL.IN != 0) {
+            while (read_len < ghosd_protocol.HEADER_SIZE) {
+                const n = stream.read(read_buf[read_len..ghosd_protocol.HEADER_SIZE]) catch break :client_loop;
+                if (n == 0) break :client_loop;
+                read_len += n;
+            }
+            if (read_len < ghosd_protocol.HEADER_SIZE) break;
+            const hdr = ghosd_protocol.decodeHeader(read_buf[0..ghosd_protocol.HEADER_SIZE]) catch break;
+            const msg_len = ghosd_protocol.HEADER_SIZE + hdr.payload_len;
+            while (read_len < msg_len) {
+                const n = stream.read(read_buf[read_len..msg_len]) catch break :client_loop;
+                if (n == 0) break :client_loop;
+                read_len += n;
+            }
+            if (read_len < msg_len) break;
+            const payload = read_buf[ghosd_protocol.HEADER_SIZE..msg_len];
+            switch (hdr.msg_type) {
+                .output => _ = posix.write(posix.STDOUT_FILENO, payload) catch {},
+                .session_ended => {
+                    log.info("client received session_ended, exiting", .{});
+                    stdoutMsg("\r\n[ghosd] session \"{s}\" ended\r\n", .{session_name});
+                    break :client_loop;
+                },
+                else => {},
+            }
+            if (read_len > msg_len) {
+                @memcpy(read_buf[0..], read_buf[msg_len..read_len]);
+                read_len -= msg_len;
+            } else {
+                read_len = 0;
+            }
+        } else if (server_revents & (posix.POLL.HUP | posix.POLL.ERR) != 0) {
+            // Server closed the connection without sending session_ended.
+            log.info("server connection closed, exiting", .{});
+            stdoutMsg("\r\n[ghosd] connection to session \"{s}\" lost\r\n", .{session_name});
+            break;
+        }
+
         if (poll_fds[0].revents & posix.POLL.IN != 0) {
             const n = posix.read(posix.STDIN_FILENO, &stdin_buf) catch break;
             if (n == 0) break;
@@ -1379,38 +1556,6 @@ fn runLocalClient(alloc: Allocator, stream: std.net.Stream, command: []const u8,
                 stream.writeAll(send_buf[0..encoded_len]) catch break :client_loop;
             }
         }
-        if (poll_fds[1].revents & posix.POLL.IN != 0) {
-            while (read_len < ghosd_protocol.HEADER_SIZE) {
-                const n = stream.read(read_buf[read_len..ghosd_protocol.HEADER_SIZE]) catch break :client_loop;
-                if (n == 0) break :client_loop;
-                read_len += n;
-            }
-            if (read_len < ghosd_protocol.HEADER_SIZE) break;
-            const hdr = ghosd_protocol.decodeHeader(read_buf[0..ghosd_protocol.HEADER_SIZE]) catch break;
-            const msg_len = ghosd_protocol.HEADER_SIZE + hdr.payload_len;
-            while (read_len < msg_len) {
-                const n = stream.read(read_buf[read_len..msg_len]) catch break :client_loop;
-                if (n == 0) break :client_loop;
-                read_len += n;
-            }
-            if (read_len < msg_len) break;
-            const payload = read_buf[ghosd_protocol.HEADER_SIZE..msg_len];
-            switch (hdr.msg_type) {
-                .output => _ = posix.write(posix.STDOUT_FILENO, payload) catch {},
-                .session_ended => {
-                    log.info("client received session_ended, exiting", .{});
-                    stderrMsg("[ghosd] session \"{s}\" ended\n", .{session_name});
-                    break :client_loop;
-                },
-                else => {},
-            }
-            if (read_len > msg_len) {
-                @memcpy(read_buf[0..], read_buf[msg_len..read_len]);
-                read_len -= msg_len;
-            } else {
-                read_len = 0;
-            }
-        }
     }
 }
 
@@ -1459,7 +1604,7 @@ fn refreshScreen(alloc: Allocator, session_name: []const u8) void {
 fn runNew(alloc: Allocator, name: []const u8, detached: bool) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
-    log.debug( "client connect", .{});
+    log.debug("client connect", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
     if (detached) {
         defer stream.close();
@@ -1475,7 +1620,7 @@ fn runNew(alloc: Allocator, name: []const u8, detached: bool) !void {
             n += r;
             if (mem.indexOfScalar(u8, resp[0..n], '\n')) |i| {
                 if (mem.startsWith(u8, resp[0..i], "ok")) {
-                    log.debug( "client new --detached session={s}", .{name});
+                    log.debug("client new --detached session={s}", .{name});
                     return;
                 }
                 return error.ServerError;
@@ -1485,25 +1630,25 @@ fn runNew(alloc: Allocator, name: []const u8, detached: bool) !void {
     }
     const cmd = try std.fmt.allocPrint(alloc, "new {s}", .{name});
     defer alloc.free(cmd);
-    log.debug( "client new session={s}", .{name});
+    log.debug("client new session={s}", .{name});
     try runLocalClient(alloc, stream, cmd, name);
 }
 
 fn runAttach(alloc: Allocator, name: []const u8) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
-    log.debug( "client connect", .{});
+    log.debug("client connect", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
     const cmd = try std.fmt.allocPrint(alloc, "attach {s}", .{name});
     defer alloc.free(cmd);
-    log.debug( "client attach session={s}", .{name});
+    log.debug("client attach session={s}", .{name});
     try runLocalClient(alloc, stream, cmd, name);
 }
 
 fn runSendKeys(alloc: Allocator, name: []const u8, keys: []const u8) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
-    log.debug( "client connect send-keys", .{});
+    log.debug("client connect send-keys", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
     defer stream.close();
     const cmd = try std.fmt.allocPrint(alloc, "send-keys {s} {s}", .{ name, keys });
@@ -1519,11 +1664,11 @@ fn runSendKeys(alloc: Allocator, name: []const u8, keys: []const u8) !void {
         if (mem.indexOfScalar(u8, resp[0..n], '\n')) |i| {
             const line = std.mem.trim(u8, resp[0..i], &std.ascii.whitespace);
             if (mem.startsWith(u8, line, "ok")) {
-                log.debug( "client send-keys session={s} len={d}", .{ name, keys.len });
+                log.debug("client send-keys session={s} len={d}", .{ name, keys.len });
                 return;
             }
             if (mem.startsWith(u8, line, "error ")) {
-                log.debug( "client send-keys error {s}", .{line});
+                log.debug("client send-keys error {s}", .{line});
                 return error.ServerError;
             }
             return error.ServerError;
@@ -1535,7 +1680,7 @@ fn runSendKeys(alloc: Allocator, name: []const u8, keys: []const u8) !void {
 fn runCapturePane(alloc: Allocator, name: []const u8) !void {
     const socket_path = try getDefaultSocketPath(alloc);
     defer alloc.free(socket_path);
-    log.debug( "client connect capture-pane", .{});
+    log.debug("client connect capture-pane", .{});
     const stream = try connectToLocalDaemonOrStart(alloc, socket_path);
     defer stream.close();
     const cmd = try std.fmt.allocPrint(alloc, "capture-pane {s}", .{name});
@@ -1552,7 +1697,7 @@ fn runCapturePane(alloc: Allocator, name: []const u8) !void {
         if (mem.indexOfScalar(u8, line_buf[0..line_len], '\n')) |i| {
             const line = std.mem.trim(u8, line_buf[0..i], &std.ascii.whitespace);
             if (mem.startsWith(u8, line, "error ")) {
-                log.debug( "client capture-pane error {s}", .{line});
+                log.debug("client capture-pane error {s}", .{line});
                 return error.ServerError;
             }
             if (!mem.startsWith(u8, line, "ok")) return error.ServerError;
@@ -1565,7 +1710,7 @@ fn runCapturePane(alloc: Allocator, name: []const u8) !void {
         if (r == 0) break;
         _ = stdout.write(line_buf[0..r]) catch {};
     } else |_| {}
-    log.debug( "client capture-pane session={s} done", .{name});
+    log.debug("client capture-pane session={s} done", .{name});
 }
 
 /// Emit OSC 555;<remote> to tell Ghostty to switch the current pane to the named remote.
